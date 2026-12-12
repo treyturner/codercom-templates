@@ -18,9 +18,9 @@ Blank lines and `#` comments are allowed. Repeated repo lines combine their even
 
 ## ResolveUpstreamMergeConflict
 
-Subscribe a GitHub fork whose workflow publishes this event. The poller uses the fork's GitHub parent as upstream and checks that the failed attempt came from `.github/workflows/upstream-merge.yml` on the fork's default branch. The producer should upload `codex-event-ResolveUpstreamMergeConflict-<run_attempt>` containing one `codex-event.json` with `fork_sha`, `upstream_sha`, and numeric `run_id`. Upload only if `git merge` fails with unresolved index entries. Gate the upload on the producing fork and the exact default branch ref, and let the merge step retain its failure status.
+Subscribe a GitHub fork whose workflow publishes this event. The [reusable merge action](../../.github/actions/resolve-upstream-merge-conflict/README.md) fetches and merges the selected upstream and uploads the conflict event. The poller uses the fork's GitHub parent as upstream and checks that the failed attempt came from `.github/workflows/upstream-merge.yml` on the fork's default branch.
 
-Phazerville already uses `.github/workflows/firmware.yml` on `main` and can keep emitting `phazerville-merge-conflict-<run_attempt>` with `phazerville-merge-conflict.json`. Its chat also asks for the firmware and build-request checks specific to that repo.
+For Phazerville, the poller expects `.github/workflows/firmware.yml` on `main` and also accepts the legacy `phazerville-merge-conflict-<run_attempt>` artifact with `phazerville-merge-conflict.json`. Its chat asks for the firmware and build-request checks specific to that repo.
 
 The poller verifies both commits, recreates the merge in `~/dev/<repo>-conflict-<key>`, and starts a native Codex chat for that worktree. Each repo and event has a home-volume ledger under `~/.local/state/github-event-tasks/`, with the existing Phazerville ledger at `~/.local/state/phazerville-conflicts/`. Coder logs the outcome and task link. If a thread-creation reply is lost, the next poll reconciles by worktree. An unresolved create or turn stays pending for review.
 

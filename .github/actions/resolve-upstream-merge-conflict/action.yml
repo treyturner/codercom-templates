@@ -1,0 +1,48 @@
+name: Merge upstream and report conflicts
+description: Merge a GitHub upstream for a build and publish a Codex event for a confirmed conflict.
+
+inputs:
+  upstream-repository:
+    description: GitHub upstream in owner/repo form.
+    required: true
+  upstream-ref:
+    description: Upstream branch, tag, or commit to fetch.
+    required: true
+  update-submodules:
+    description: Initialize and update submodules recursively after a successful merge.
+    default: 'false'
+
+outputs:
+  fork-sha:
+    description: Full fork commit SHA before the merge.
+    value: ${{ steps.merge.outputs.fork-sha }}
+  upstream-sha:
+    description: Full upstream commit SHA selected by the fetch.
+    value: ${{ steps.merge.outputs.upstream-sha }}
+  source-short-sha:
+    description: Abbreviated FETCH_HEAD for build metadata after a successful merge.
+    value: ${{ steps.merge.outputs.source-short-sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Merge upstream
+      id: merge
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        UPSTREAM_REPOSITORY: ${{ inputs.upstream-repository }}
+        UPSTREAM_REF: ${{ inputs.upstream-ref }}
+        UPDATE_SUBMODULES: ${{ inputs.update-submodules }}
+      run: bash "$ACTION_PATH/merge.sh"
+
+    - name: Upload merge conflict event
+      if: >-
+        failure() && steps.merge.outputs.event-path != '' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+        contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event_name)
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: codex-event-ResolveUpstreamMergeConflict-${{ github.run_attempt }}
+        path: ${{ steps.merge.outputs.event-path }}
+        if-no-files-found: error
