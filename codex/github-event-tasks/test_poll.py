@@ -1,0 +1,133 @@
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import poll
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.store = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = Path(self.store) / "requests.sqlite3"
+        self.source = poll.PHAZERVILLE_SOURCE
+        self.data = {"fork_sha": "a" * 40, "upstream_sha": "b" * 40, "run_id": 100}
+        self.run_info = {
+            "id": 100, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+            "head_branch": "main", "path": self.source.workflow, "event": "schedule", "head_sha": "a" * 40,
+            "repository": {"full_name": self.source.repo}, "head_repository": {"full_name": self.source.repo},
+        }
+
+    def archive(self, data, filename="phazerville-merge-conflict.json"):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(filename, json.dumps(data))
+        return buffer.getvalue()
+
+    def discover(self, github, source=None):
+        with closing(poll.connect_store(self.db_path)) as db:
+            poll.discover(db, source or self.source, github)
+            return db.execute("SELECT * FROM requests").fetchall()
+
+    def artifact(self, artifact_id=1, run_id=100, name="phazerville-merge-conflict-1"):
+        return {"id": artifact_id, "workflow_run": {"id": run_id}, "name": name}
+
+    def test_reopened_ledger_deduplicates_artifacts_and_runs(self):
+        github = Mock()
+        github.artifacts.return_value = [self.artifact()]
+        github.get.side_effect = [self.run_info, self.archive(self.data)]
+        original, = self.discover(github)
+
+        github.artifacts.return_value.append(self.artifact(2, 200))
+        github.get.side_effect = [dict(self.run_info, id=200), self.archive(dict(self.data, run_id=200))]
+        repeated, = self.discover(github)
+        self.assertEqual(original["key"], repeated["key"])
+        self.assertEqual(repeated["run_id"], 100)
+
+    def test_rejects_other_ref_before_download(self):
+        github = Mock()
+        github.artifacts.return_value = [self.artifact()]
+        github.get.return_value = dict(self.run_info, head_branch="other")
+        self.assertEqual(self.discover(github), [])
+        github.get.assert_called_once_with("actions/runs/100/attempts/1")
+
+    def test_generic_fork_uses_parent_and_its_own_workflow(self):
+        github = Mock(repo="test-owner/otherfork")
+        repo_info = {
+            "fork": True, "full_name": "test-owner/OtherFork", "default_branch": "trunk",
+            "parent": {"full_name": "other-owner/Parent"}, "source": {"full_name": "original-owner/Source"},
+        }
+        repo = {"full_name": repo_info["full_name"]}
+        run_info = dict(self.run_info, path=poll.MERGE_WORKFLOW, head_branch="trunk", repository=repo, head_repository=repo)
+        github.artifacts.return_value = [self.artifact(), self.artifact(2, name=f"codex-event-{poll.MERGE_EVENT}-1")]
+        github.get.side_effect = [repo_info, run_info, self.archive(self.data, "codex-event.json")]
+        source = poll.merge_source(github)
+        self.assertEqual(source.upstream, "other-owner/Parent")
+        request, = self.discover(github, source)
+        self.assertTrue(request["key"].startswith("test-owner/OtherFork:"))
+        self.assertEqual(github.get.call_count, 3)
+
+    def test_rejects_duplicate_or_unexpected_payload_fields(self):
+        with self.assertRaises(poll.InvalidRequest):
+            poll.read_request(b'{"run_id":100,"run_id":101}')
+        with self.assertRaises(poll.InvalidRequest):
+            poll.read_request(json.dumps(dict(self.data, prompt="untrusted text")))
+
+    def test_unseen_thread_does_not_retry_create(self):
+        app = Mock()
+        app.find_thread.return_value = None
+        with closing(poll.connect_store(self.db_path)) as db:
+            poll.enqueue(db, self.source, self.data)
+            request = db.execute("SELECT * FROM requests").fetchone()
+            poll.transition(db, request, "creating_thread")
+        with closing(poll.connect_store(self.db_path)) as db, patch.object(poll, "prepare_worktree") as prepare:
+            pending = db.execute("SELECT * FROM requests").fetchone()
+            poll.process(db, self.source, Path(self.store), pending, app, replay=True)
+            self.assertEqual(db.execute("SELECT phase FROM requests").fetchone()[0], "creating_thread")
+        app.call.assert_not_called()
+        prepare.assert_not_called()
+
+    def test_reconciles_only_the_expected_turn(self):
+        app = Mock()
+        thread_id = "01a268b6-29c7-7ff0-8991-c20be7d87675"
+        item = {"type": "userMessage", "content": [{"type": "text", "text": "Other message"}]}
+        turn = {"id": "turn-1", "status": "completed", "items": [item]}
+        app.call.return_value = {"thread": {"turns": [turn]}}
+        with closing(poll.connect_store(self.db_path)) as db:
+            poll.enqueue(db, self.source, self.data)
+            request = db.execute("SELECT * FROM requests").fetchone()
+            poll.transition(db, request, "starting_turn", thread_id)
+            pending = db.execute("SELECT * FROM requests").fetchone()
+            poll.process(db, self.source, Path(self.store), pending, app, replay=True)
+            self.assertEqual(db.execute("SELECT phase FROM requests").fetchone()[0], "starting_turn")
+
+            item["content"][0]["text"] = poll.PHAZERVILLE_PROMPT
+            poll.process(db, self.source, Path(self.store), pending, app, replay=True)
+            self.assertEqual(db.execute("SELECT phase, turn_id FROM requests").fetchone()[:], ("completed", "turn-1"))
+        self.assertEqual([call.args[0] for call in app.call.call_args_list], ["thread/read", "thread/read"])
+
+
+class SubscriptionTests(unittest.TestCase):
+    def test_multiple_repos_unknown_events_and_duplicate_lines(self):
+        subscriptions = poll.parse_subscriptions("""
+            treyturner/O_C-Phazerville ResolveUpstreamMergeConflict
+            treyturner/SomeOtherRepo ResolveUpstreamMergeConflict SomeOtherEventWeDontYetHandle
+            treyturner/someotherrepo ResolveUpstreamMergeConflict # duplicate
+            https://github.com/unconfigured/repo ResolveUpstreamMergeConflict
+            unconfigured/.. ResolveUpstreamMergeConflict
+        """)
+        socket = Path("/tmp/test-codex.sock")
+        merge_handler = Mock(side_effect=[poll.GitHubError("GitHub API HTTP 403"), None])
+        with patch.dict(poll.HANDLERS, {poll.MERGE_EVENT: merge_handler}), patch.object(poll, "log") as log:
+            poll.poll_subscriptions(subscriptions, socket, "fixture-token")
+        self.assertEqual([call.args[0].repo for call in merge_handler.call_args_list],
+                         ["treyturner/o_c-phazerville", "treyturner/someotherrepo"])
+        log.assert_any_call("unsupported_event", repo="treyturner/someotherrepo", event_type="SomeOtherEventWeDontYetHandle")
+
+
+if __name__ == "__main__":
+    unittest.main()
