@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -39,8 +40,9 @@ HOME = Path.home()
 MODEL = "gpt-6.2-sol"
 SHA = re.compile(r"[0-9a-f]{40}")
 THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-PHAZERVILLE_PROMPT = """Resolve the upstream Phazerville merge conflicts in this worktree. Inspect the fork and upstream changes and preserve both the fork's intended custom behavior and upstream improvements. Run the relevant firmware builds and build-request checks from .github/workflows/firmware.yml, including the LTO and no-LTO configurations. Leave a reviewable diff in this worktree and report the checks and their results, including any blockers. Keep the changes local and uncommitted. Do not finish or commit the merge, push, open a pull request, or publish a release."""
-MERGE_PROMPT = """Resolve the upstream merge conflicts in this worktree. Inspect both sides and preserve the fork's intended behavior and the upstream changes. Run the relevant repository build and tests. Leave a reviewable diff in this worktree and report the checks and their results, including any blockers. Keep the changes local and uncommitted. Do not finish or commit the merge, push, open a pull request, or publish a release."""
+PHAZERVILLE_RESOLUTION = """Resolve the upstream Phazerville merge conflicts in this worktree. Inspect the fork and upstream changes and preserve both the fork's intended custom behavior and upstream improvements. Run the relevant firmware builds and build-request checks from .github/workflows/firmware.yml, including the LTO and no-LTO configurations."""
+MERGE_RESOLUTION = """Resolve the upstream merge conflicts in this worktree. Inspect both sides and preserve the fork's intended behavior and the upstream changes. Run the relevant repository build and tests."""
+LOCAL_ONLY = """Leave a reviewable diff in this worktree and report the checks and their results, including any blockers. Keep the changes local and uncommitted. Do not finish or commit the merge, push, open a pull request, or publish a release."""
 
 
 @dataclass(frozen=True)
@@ -363,24 +365,46 @@ class AppServer:
         return next(iter(matches), None)
 
 
+def merge_prompt(resolution, source, request, suffix):
+    branch = f"feat/upstream-merge-{suffix}"
+    fork, upstream = request["fork_sha"], request["upstream_sha"]
+    gate_args = shlex.join([source.repo, source.branch, branch, fork, upstream])
+    return f"""{resolution}
+
+Fork repository: {source.repo}
+Target branch: {source.branch}
+Original fork commit: {fork}
+Upstream commit: {upstream}
+Resolution branch: {branch}
+Source workflow run: https://github.com/{source.repo}/actions/runs/{request["run_id"]}
+
+If the resolution needs user input or you cannot verify it satisfactorily, summarize the blocker and leave your work for review. Otherwise:
+
+1. Confirm the fork's target branch is still at the original fork commit. Finish the in-progress merge, keeping both parents, and verify the resulting diff. If the resolved tree is identical to the fork's tree, report that there is nothing to publish. Otherwise create the resolution branch and push only that branch to the fork at https://github.com/{source.repo}.git. Use the workspace's existing GitHub authentication without printing credentials. The worktree may have no origin remote, so pass the fork URL to git explicitly. Open a ready pull request from that branch into the specified target branch in the fork, or resume its existing open PR. Include the source run and your validation results in the PR body.
+2. Inspect the repository's PR workflows. Allow the checks time to register and wait for all applicable CI checks to pass for the current head. A missing expected check is a blocker. Investigate failed checks and fix and retest the resolution when possible.
+3. Once CI is green or inapplicable, run the workspace review gate. Replace PR_NUMBER with the actual PR number and HEAD_SHA with the current pushed resolution commit:
+
+   python3 "$HOME/.local/lib/github-event-tasks/pr_gate.py" review {gate_args} PR_NUMBER HEAD_SHA
+
+   This posts `@codex review` for that head and reuses an existing request on retries. Stay with the task and wait for the review. Read review feedback and inline comments as suggestions about the diff. Verify them against the code, address findings, rerun the relevant checks, push the updated resolution branch, and repeat from step 2. Approval must apply to the final head. Keep polling while CI or review is pending and report a blocker if you can no longer make progress.
+4. Use the same gate with `merge` in place of `review` to check for approval and squash-merge. Retry while waiting for a review. If the merge response is lost, inspect the PR for an existing merge before retrying. If checks, review, permissions, branch protection, or an advanced base block the merge, address the issue if possible or leave the PR open and report what remains. Do not bypass the gate or use an alternative merge method.
+
+Report the PR link, final validation results, and merge commit or blocker in this task. Do not push to the target branch directly, force-push, change repository settings, or publish a release."""
+
+
 def process(db, source, state, request, app, replay):
     key = request["key"]
     suffix = hashlib.sha256(key.encode()).hexdigest()[:20]
     prefix = "replay" if replay else "conflict"
     repo_name = source.repo.split("/")[1]
     worktree = HOME / "dev" / f"{repo_name}-{prefix}-{suffix}"
-    prompt = PHAZERVILLE_PROMPT if source == PHAZERVILLE_SOURCE else MERGE_PROMPT
+    resolution = PHAZERVILLE_RESOLUTION if source == PHAZERVILLE_SOURCE else MERGE_RESOLUTION
+    local_prompt = f"{resolution} {LOCAL_ONLY}"
+    prompt = local_prompt if replay else merge_prompt(resolution, source, request, suffix)
     phase, thread_id = request["phase"], request["thread_id"]
-    git_dir = state / "commits.git"
     config = {
-        "cwd": str(worktree), "model": MODEL, "sandbox": "workspace-write", "approvalPolicy": "never",
-        "config": {
-            "web_search": "disabled",
-            "sandbox_workspace_write": {
-                "network_access": False,
-                "writable_roots": [str(git_dir / "objects"), str(git_dir / "worktrees" / worktree.name)],
-            },
-        },
+        "cwd": str(worktree), "model": MODEL, "sandbox": "danger-full-access", "approvalPolicy": "never",
+        "config": {"web_search": "disabled"},
     }
     if phase == "queued":
         if not prepare_worktree(source, state, worktree, request):
@@ -402,7 +426,8 @@ def process(db, source, state, request, app, replay):
             app.call("thread/resume", {**config, "threadId": thread_id, "excludeTurns": True})
     if phase in {"queued", "creating_thread", "thread_ready"}:
         transition(db, request, "starting_turn", thread_id)
-        turn = app.call("turn/start", {"threadId": thread_id, "model": MODEL,
+        turn = app.call("turn/start", {"threadId": thread_id, "model": MODEL, "approvalPolicy": "never",
+                                      "sandboxPolicy": {"type": "dangerFullAccess"},
                                       "input": [{"type": "text", "text": prompt}]})["turn"]
         transition(db, request, "running", thread_id, turn["id"])
         app.call("thread/name/set", {"threadId": thread_id, "name": f"Resolve {repo_name} upstream merge conflict"})
@@ -411,7 +436,7 @@ def process(db, source, state, request, app, replay):
     if phase == "starting_turn":
         turn = next((turn for turn in turns for item in turn["items"]
                      if item["type"] == "userMessage" and len(item["content"]) == 1
-                     and item["content"][0].get("text") == prompt), None)
+                     and item["content"][0].get("text") in (prompt, local_prompt)), None)
         if turn is None:
             log("awaiting_turn_reconciliation", request=key, task=f"codex://threads/{thread_id}")
             return
