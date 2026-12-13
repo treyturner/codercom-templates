@@ -28,11 +28,11 @@ The poller verifies both commits, recreates the merge in `~/dev/<repo>-conflict-
 
 New tasks run with Full Access inside the Coder workspace. The live task stops for input if it cannot validate the resolution. Otherwise it pushes a resolution branch to the subscribed fork, opens a PR with the checks it ran, and waits for applicable CI. It requests `@codex review`, addresses findings, and repeats CI and review for each updated head.
 
-The workspace needs an authenticated `gh` user that can push, open PRs, request [Codex GitHub reviews](https://learn.chatgpt.com/docs/third-party/github), and squash-merge in the subscribed fork. The Actions read-only token remains the poller's discovery credential. Enable squash merges and connect the fork to Codex review before enabling the workspace. GitHub's required checks, approvals, and merge rules still apply.
+The workspace needs an authenticated `gh` user that can push, open PRs, request [Codex GitHub reviews](https://learn.chatgpt.com/docs/third-party/github), and merge in the subscribed fork. The Actions read-only token remains the poller's discovery credential. The fork and target branch must allow merge commits. Connect the fork to Codex review before enabling the workspace. GitHub's required checks, approvals, and merge rules still apply.
 
-The installed PR gate reuses the review request for a given head. It accepts a Codex approval or clean review that identifies that commit, rechecks CI and the base, and asks GitHub to squash-merge that exact head. A reaction alone leaves the task waiting for a commit-specific verdict. If the workspace stops during review, open the native task to resume the PR loop.
+The installed PR gate runs from the resolution worktree and verifies that the PR head contains both the original fork and upstream commits. It reuses the review request for a given head, waits for a Codex approval or clean review that identifies that commit, rechecks CI and the base, and asks GitHub to merge that exact head using a merge commit. A reaction alone leaves the task waiting for a commit-specific verdict. If the workspace stops during review, open the native task to resume the PR loop.
 
-The squash commit records the upstream SHA in an `Upstream-Merge-Commit` trailer. Squashing drops the upstream parent, so later jobs that use Git ancestry can encounter the same upstream conflict again.
+Keeping the upstream commit in the fork's history lets later scheduled runs recognize an already integrated tip. A later upstream update can use the integrated revision as its merge base. This also applies to resolutions that leave the fork's files unchanged.
 
 ## Replay a fixture
 

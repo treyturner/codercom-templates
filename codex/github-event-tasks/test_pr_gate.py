@@ -1,5 +1,9 @@
+import os
+import subprocess
+import tempfile
 import unittest
 from argparse import Namespace
+from pathlib import Path
 from unittest.mock import patch
 
 import pr_gate
@@ -31,6 +35,7 @@ class PullRequestGateTests(unittest.TestCase):
         self.statuses = []
         self.operations = []
         self.enterContext(patch.object(pr_gate, "gh", side_effect=self.github))
+        self.check_history = self.enterContext(patch.object(pr_gate, "check_history"))
 
     def github(self, *args):
         if args[:2] == ("pr", "view"):
@@ -91,9 +96,17 @@ class PullRequestGateTests(unittest.TestCase):
         self.comments.append(dict(self.clean, created_at="2026-12-10T12:03:00Z"))
         pr_gate.run(self.args)
         merge, = self.operations
-        self.assertIn("merge_method=squash", merge)
+        self.assertIn("merge_method=merge", merge)
         self.assertIn(f"sha={self.args.head}", merge)
-        self.assertIn(f"commit_message=Upstream-Merge-Commit: {self.args.upstream}", merge)
+
+    def test_missing_upstream_ancestry_blocks_review_and_merge(self):
+        self.check_history.side_effect = pr_gate.Blocked("The PR head must retain both commits")
+        self.comments = [self.request, self.clean]
+        for action in ("review", "merge"):
+            self.args.action = action
+            with self.assertRaisesRegex(pr_gate.Blocked, "retain both commits"):
+                pr_gate.run(self.args)
+        self.assertEqual(self.operations, [])
 
     def test_final_checks_block_merge_if_pr_changed_during_review_lookup(self):
         self.args.action = "merge"
@@ -112,3 +125,64 @@ class PullRequestGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(pr_gate.Blocked, message):
                     pr_gate.run(self.args)
         self.assertEqual(self.operations, [])
+
+
+class ResolutionHistoryTests(unittest.TestCase):
+    def test_merge_retains_the_upstream_commit_for_the_next_sync(self):
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args, check=True):
+            return subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=repo, check=check, capture_output=True, text=True,
+            )
+
+        config = repo / "platformio.ini"
+        git("init", "-b", "fork")
+        config.write_text("build_flags = base\n")
+        git("add", config.name)
+        git("commit", "-m", "Common ancestor")
+        git("branch", "upstream")
+        config.write_text("build_flags = base custom\n")
+        git("commit", "-am", "Fork settings")
+        fork = git("rev-parse", "HEAD").stdout.strip()
+        git("switch", "upstream")
+        config.write_text("build_flags = base upstream\n")
+        git("commit", "-am", "Upstream settings")
+        upstream = git("rev-parse", "HEAD").stdout.strip()
+
+        git("switch", "-c", "resolution", "fork")
+        self.assertEqual(git("merge", "upstream", check=False).returncode, 1)
+        self.assertTrue(git("ls-files", "-u").stdout)
+        config.write_text("build_flags = base custom\n")
+        git("add", config.name)
+        git("commit", "-m", "Resolve conflict by retaining the fork settings")
+        resolution = git("rev-parse", "HEAD").stdout.strip()
+        git("diff", "--exit-code", fork, resolution)
+
+        git("switch", "-c", "squashed", "fork")
+        git("merge", "--squash", "resolution")
+        git("commit", "--allow-empty", "-m", "Squash resolution")
+        squashed = git("rev-parse", "HEAD").stdout.strip()
+        git("diff", "--exit-code", resolution, squashed)
+        with patch.dict(os.environ, {"GIT_DIR": str(repo / ".git")}):
+            pr_gate.check_history(Namespace(fork=fork, upstream=upstream, head=resolution))
+            with self.assertRaisesRegex(pr_gate.Blocked, "retain both"):
+                pr_gate.check_history(Namespace(fork=fork, upstream=upstream, head=squashed))
+        self.assertEqual(git("merge", "upstream", check=False).returncode, 1)
+        self.assertTrue(git("ls-files", "-u").stdout)
+        git("merge", "--abort")
+
+        git("switch", "fork")
+        git("merge", "--no-ff", "resolution", "-m", "Merge resolution PR")
+        git("merge-base", "--is-ancestor", upstream, "fork")
+
+        git("switch", "upstream")
+        (repo / "README.md").write_text("The next upstream change.\n")
+        git("add", "README.md")
+        git("commit", "-m", "Update upstream documentation")
+        self.assertEqual(git("merge-base", "fork", "upstream").stdout.strip(), upstream)
+        git("switch", "fork")
+        git("merge", "--no-commit", "--no-ff", "upstream")
+        self.assertFalse(git("ls-files", "-u").stdout)
+        self.assertEqual(config.read_text(), "build_flags = base custom\n")

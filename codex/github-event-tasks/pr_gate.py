@@ -34,6 +34,17 @@ def pages(endpoint, key=None):
     return [item for page in batches for item in (page if key is None else page[key])]
 
 
+def check_history(args):
+    for commit in (args.fork, args.upstream):
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "merge-base", "--is-ancestor", commit, args.head],
+            capture_output=True, timeout=30,
+        )
+        if result.returncode:
+            raise Blocked("The PR head must retain both the original fork and upstream commits. "
+                          "Check the history in the resolution worktree.")
+
+
 def check_pr(args):
     pr = gh("pr", "view", str(args.pr), "--repo", args.repo, "--json", PR_FIELDS)
     if (pr["state"] != "OPEN" or pr["isDraft"] or pr["isCrossRepository"]
@@ -80,6 +91,7 @@ def run(args):
     comments_endpoint = f"repos/{args.repo}/issues/{args.pr}/comments"
     marker = f"@codex review\n\n<!-- upstream-merge-review:{args.head} -->"
     check_pr(args)
+    check_history(args)
     comments = pages(comments_endpoint)
     login = gh("api", "user")["login"]
     request = next((c for c in reversed(comments) if c["user"]["login"] == login and c["body"] == marker), None)
@@ -97,13 +109,11 @@ def run(args):
     if pr["reviewDecision"] == "CHANGES_REQUESTED":
         raise Blocked("Outstanding requested changes block the merge.")
     result = gh(
-        "api", "-X", "PUT", f"{endpoint}/merge", "-f", "merge_method=squash", "-f", f"sha={args.head}",
-        "-f", "commit_title=Resolve upstream merge conflict",
-        "-f", f"commit_message=Upstream-Merge-Commit: {args.upstream}",
+        "api", "-X", "PUT", f"{endpoint}/merge", "-f", "merge_method=merge", "-f", f"sha={args.head}",
     )
     if not result["merged"]:
-        raise Blocked("GitHub did not complete the squash merge.")
-    print(f"Squash-merged https://github.com/{args.repo}/pull/{args.pr} as {result['sha']}")
+        raise Blocked("GitHub did not complete the merge.")
+    print(f"Merged https://github.com/{args.repo}/pull/{args.pr} as {result['sha']}")
 
 
 def main():

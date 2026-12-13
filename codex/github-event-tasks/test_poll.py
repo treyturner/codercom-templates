@@ -131,7 +131,7 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertIn("LTO and no-LTO", prompt)
                 self.assertEqual("Keep the changes local and uncommitted" in prompt, replay)
                 self.assertEqual("@codex review" in prompt, not replay)
-                self.assertEqual("squash-merge" in prompt, not replay)
+                self.assertEqual("using a merge commit" in prompt, not replay)
 
 
 class SubscriptionTests(unittest.TestCase):
