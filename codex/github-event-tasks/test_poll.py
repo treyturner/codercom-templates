@@ -105,10 +105,33 @@ class DiscoveryTests(unittest.TestCase):
             poll.process(db, self.source, Path(self.store), pending, app, replay=True)
             self.assertEqual(db.execute("SELECT phase FROM requests").fetchone()[0], "starting_turn")
 
-            item["content"][0]["text"] = poll.PHAZERVILLE_PROMPT
-            poll.process(db, self.source, Path(self.store), pending, app, replay=True)
+            item["content"][0]["text"] = f"{poll.PHAZERVILLE_RESOLUTION} {poll.LOCAL_ONLY}"
+            poll.process(db, self.source, Path(self.store), pending, app, replay=False)
             self.assertEqual(db.execute("SELECT phase, turn_id FROM requests").fetchone()[:], ("completed", "turn-1"))
         self.assertEqual([call.args[0] for call in app.call.call_args_list], ["thread/read", "thread/read"])
+
+    def test_starts_full_access_turns_and_keeps_replay_local(self):
+        for replay in (False, True):
+            with self.subTest(replay=replay), closing(poll.connect_store(":memory:")) as db:
+                app = Mock()
+                app.call.side_effect = [
+                    {"thread": {"id": "01a268b6-29c7-7ff0-8991-c20be7d87675"}},
+                    {"turn": {"id": "turn-1"}},
+                    {},
+                ]
+                poll.enqueue(db, self.source, self.data)
+                request = db.execute("SELECT * FROM requests").fetchone()
+                with patch.object(poll, "prepare_worktree", return_value=True):
+                    poll.process(db, self.source, Path(self.store), request, app, replay=replay)
+                start, turn, _ = [call.args[1] for call in app.call.call_args_list]
+                self.assertEqual(start["sandbox"], "danger-full-access")
+                self.assertFalse(start["ephemeral"])
+                self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess"})
+                prompt = turn["input"][0]["text"]
+                self.assertIn("LTO and no-LTO", prompt)
+                self.assertEqual("Keep the changes local and uncommitted" in prompt, replay)
+                self.assertEqual("@codex review" in prompt, not replay)
+                self.assertEqual("using a merge commit" in prompt, not replay)
 
 
 class SubscriptionTests(unittest.TestCase):

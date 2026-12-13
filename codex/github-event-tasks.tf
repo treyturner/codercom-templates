@@ -1,7 +1,7 @@
 data "coder_parameter" "github_event_tasks" {
   name         = "github_event_tasks"
   display_name = "GitHub event tasks"
-  description  = "Create native Codex chats for this workspace's GitHub event subscriptions."
+  description  = "Start full-access Codex chats that can resolve GitHub events and merge reviewed pull requests."
   type         = "bool"
   form_type    = "switch"
   mutable      = true
@@ -34,6 +34,14 @@ resource "coder_script" "github_event_tasks" {
     umask 077
     socket="$${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
     [[ -S "$socket" ]] || exit 0
+    guard="$HOME/.local/lib/github-event-tasks/pr_gate.py"
+    install -d -m 700 "$(dirname "$guard")"
+    tmp=$(mktemp "$guard.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp" <<'GITHUB_EVENT_PR_GATE'
+    ${file("${path.module}/github-event-tasks/pr_gate.py")}
+    GITHUB_EVENT_PR_GATE
+    mv -f "$tmp" "$guard"
     export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
     exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script - <<'GITHUB_EVENT_POLLER'
     ${file("${path.module}/github-event-tasks/poll.py")}
