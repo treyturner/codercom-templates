@@ -1,7 +1,7 @@
 data "coder_parameter" "github_event_tasks" {
   name         = "github_event_tasks"
   display_name = "GitHub event tasks"
-  description  = "Start full-access Codex chats that can resolve GitHub events and merge reviewed pull requests."
+  description  = "Run subscribed GitHub event handlers. Conflict resolution uses full-access Codex chats."
   type         = "bool"
   form_type    = "switch"
   mutable      = true
@@ -11,7 +11,7 @@ data "coder_parameter" "github_event_tasks" {
 data "coder_parameter" "github_event_subscriptions" {
   name         = "github_event_subscriptions"
   display_name = "GitHub event subscriptions"
-  description  = "Enter one owner/repo per line followed by one or more space-separated event names."
+  description  = "Enter owner/repo followed by space-separated event names. Use @me KeepWorkflowsAlive for owned repositories."
   type         = "string"
   form_type    = "textarea"
   mutable      = true
@@ -44,6 +44,26 @@ resource "coder_script" "github_event_tasks" {
     mv -f "$tmp" "$guard"
     export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
     exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script - <<'GITHUB_EVENT_POLLER'
+    ${file("${path.module}/github-event-tasks/poll.py")}
+    GITHUB_EVENT_POLLER
+  BASH
+}
+
+resource "coder_script" "keep_workflows_alive" {
+  count = data.coder_workspace.me.start_count > 0 && data.coder_parameter.github_event_tasks.value == "true" ? 1 : 0
+
+  agent_id           = coder_agent.main.id
+  display_name       = "Keep GitHub workflows alive"
+  run_on_start       = true
+  start_blocks_login = false
+  cron               = "CRON_TZ=UTC 0 17 3 * * *"
+
+  script = <<-BASH
+    #!/bin/bash
+    set -eu
+    umask 077
+    export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
+    exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script - --keep-workflows-alive <<'GITHUB_EVENT_POLLER'
     ${file("${path.module}/github-event-tasks/poll.py")}
     GITHUB_EVENT_POLLER
   BASH

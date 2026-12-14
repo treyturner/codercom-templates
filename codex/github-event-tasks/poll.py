@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -20,8 +21,9 @@ import zipfile
 import zlib
 from contextlib import closing
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -30,6 +32,9 @@ from websockets.sync.client import unix_connect
 
 PHAZERVILLE = "treyturner/O_C-Phazerville"
 MERGE_EVENT = "ResolveUpstreamMergeConflict"
+KEEP_WORKFLOWS_EVENT = "KeepWorkflowsAlive"
+OWNER_SUBSCRIPTION = "@me"
+INACTIVE_WORKFLOW = "disabled_inactivity"
 MERGE_WORKFLOW = ".github/workflows/upstream-merge.yml"
 WORKFLOW_TRIGGERS = {"push", "schedule", "workflow_dispatch"}
 EVENT_ARTIFACT = re.compile(rf"codex-event-{MERGE_EVENT}-([1-9][0-9]{{0,8}})")
@@ -61,7 +66,10 @@ class InvalidRequest(Exception):
 
 
 class GitHubError(Exception):
-    pass
+    def __init__(self, message, *, status=None, retry_at=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_at = retry_at
 
 
 class RpcError(Exception):
@@ -92,6 +100,9 @@ def parse_subscriptions(text):
         if not words:
             continue
         repo, *events = words
+        if repo == OWNER_SUBSCRIPTION and events == [KEEP_WORKFLOWS_EVENT]:
+            subscriptions[repo] = {KEEP_WORKFLOWS_EVENT}
+            continue
         if not valid_repo(repo) or not events or not all(EVENT_NAME.fullmatch(event) for event in events):
             log("invalid_subscription", line=number)
             continue
@@ -145,27 +156,57 @@ def unzip_request(data, filename):
         raise InvalidRequest("invalid artifact zip") from exc
 
 
+def github_http_error(exc):
+    status = exc.code
+    retry_at = None
+    if status in (403, 429):
+        retry_after = exc.headers.get("Retry-After", "")
+        remaining = exc.headers.get("X-RateLimit-Remaining")
+        reset = exc.headers.get("X-RateLimit-Reset", "")
+        if (status == 429 or retry_after or remaining == "0"
+                or b"secondary rate limit" in exc.read(4096).lower()):
+            now = math.ceil(time.time())
+            deadlines = []
+            if retry_after.isdecimal():
+                deadlines.append(now + int(retry_after))
+            if remaining == "0" and reset.isdecimal():
+                deadlines.append(int(reset))
+            retry_at = max(deadlines, default=now + 60)
+            if retry_at <= now:
+                retry_at = now + 60
+    return GitHubError(f"GitHub API HTTP {status}", status=status, retry_at=retry_at)
+
+
+def github_json(data):
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError) as exc:
+        raise GitHubError("invalid GitHub API response") from exc
+
+
 class GitHub:
     def __init__(self, repo, token=None):
         self.repo = repo
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def get(self, path="", limit=2_000_000, download=False):
-        base = f"https://api.github.com/repos/{self.repo}"
+    def request(self, path, limit=2_000_000, download=False, method="GET"):
+        base = "https://api.github.com"
+        if self.repo is not None:
+            base = f"{base}/repos/{self.repo}"
         url = f"{base}/{path}" if path else base
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         try:
             try:
-                response = self.opener.open(Request(url, headers=headers), timeout=20)
+                response = self.opener.open(Request(url, headers=headers, method=method), timeout=20)
             except HTTPError as exc:
                 with exc:
                     if download and exc.code == 302:
                         location = exc.headers.get("Location", "")
                     else:
-                        raise GitHubError(f"GitHub API HTTP {exc.code}") from None
+                        raise github_http_error(exc) from None
                 target = urlsplit(location)
                 host = target.hostname or ""
                 if (target.scheme != "https" or target.username or target.password
@@ -175,21 +216,49 @@ class GitHub:
                 response = self.opener.open(Request(location), timeout=20)
             with response:
                 data = response.read(limit + 1)
+                status = response.status
+                link = response.headers.get("Link", "")
         except HTTPError as exc:
             exc.close()
             raise GitHubError(f"artifact storage HTTP {exc.code}") from None
-        except (OSError, URLError, ValueError) as exc:
+        except (OSError, HTTPException, ValueError) as exc:
             raise GitHubError("GitHub request failed") from exc
         if len(data) > limit:
             if download:
                 raise InvalidRequest("artifact exceeds size limit")
             raise GitHubError("GitHub API response exceeds size limit")
-        if download:
-            return data
-        try:
-            return json.loads(data)
-        except (ValueError, RecursionError) as exc:
-            raise GitHubError("invalid GitHub API response") from exc
+        return data, status, link
+
+    def get(self, path="", limit=2_000_000, download=False):
+        data, _, _ = self.request(path, limit, download)
+        return data if download else github_json(data)
+
+    def get_object(self, path=""):
+        data = self.get(path)
+        if not isinstance(data, dict):
+            raise GitHubError("expected a GitHub API object")
+        return data
+
+    def collection(self, path, key=None):
+        query = "&" if "?" in path else "?"
+        page = 1
+        while True:
+            data, _, link = self.request(f"{path}{query}per_page=100&page={page}")
+            items = github_json(data)
+            if key is not None:
+                items = items.get(key) if isinstance(items, dict) else None
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise GitHubError("expected a GitHub API list of objects")
+            yield from items
+            # Use the Link header to detect another page, keeping the destination fixed.
+            if not re.search(r'(?:^|,)\s*<[^>]*>\s*;\s*rel="next"', link):
+                return
+            page += 1
+
+    def enable_workflow(self, workflow_id):
+        _, status, _ = self.request(f"actions/workflows/{workflow_id}/enable", method="PUT")
+        if status != 204:
+            raise GitHubError(f"workflow enable returned HTTP {status}, expected 204", status=status)
 
     def artifacts(self):
         page = 1
@@ -512,9 +581,133 @@ def error_reason(exc):
     return str(exc) if isinstance(exc, (RpcError, GitHubError, InvalidRequest)) else type(exc).__name__
 
 
+def maintenance_failure(exc, operation, **context):
+    reason = str(exc)
+    if exc.retry_at is not None:
+        reason = "GitHub rate limit reached; maintenance will resume on a later pass"
+        context["retry_at"] = exc.retry_at
+    elif exc.status == 401:
+        reason = "GitHub rejected the maintenance token; check the workspace token file"
+    elif exc.status in (403, 404):
+        reason = f"{reason}; check repository access, Actions token permissions, and repository policy"
+    log("workflow_maintenance_failed", operation=operation, status=exc.status, reason=reason, **context)
+    if exc.retry_at is not None or exc.status == 401:
+        raise exc
+
+
+def owned_repositories(github):
+    login = github.get_object("user").get("login")
+    if not isinstance(login, str) or not valid_repo(f"{login}/_"):
+        raise GitHubError("GitHub did not return a valid authenticated account")
+    repos = set()
+    for repo in github.collection("user/repos?affiliation=owner"):
+        name = repo.get("full_name")
+        owner = repo.get("owner")
+        owner_login = owner.get("login") if isinstance(owner, dict) else None
+        if (valid_repo(name) and isinstance(owner_login, str)
+                and name.split("/")[0].lower() == owner_login.lower() == login.lower()):
+            repos.add(name.lower())
+    return repos
+
+
+def workflow_state(github, path, workflow_id):
+    workflow = github.get_object(path)
+    state = workflow.get("state")
+    if (not positive_id(workflow.get("id")) or workflow["id"] != workflow_id
+            or not isinstance(state, str) or not state):
+        raise GitHubError("unexpected GitHub workflow response")
+    return state
+
+
+def maintain_workflow(github, workflow_id, dry_run):
+    path = f"actions/workflows/{workflow_id}"
+    operation = "check_workflow_state"
+    try:
+        if workflow_state(github, path, workflow_id) != INACTIVE_WORKFLOW:
+            return
+        if dry_run:
+            log("workflow_would_enable", repo=github.repo, workflow_id=workflow_id)
+            return
+        operation = "enable_workflow"
+        github.enable_workflow(workflow_id)
+        operation = "verify_workflow_state"
+        if workflow_state(github, path, workflow_id) != "active":
+            raise GitHubError("workflow did not report active after enabling")
+        log("workflow_enabled", repo=github.repo, workflow_id=workflow_id)
+    except GitHubError as exc:
+        maintenance_failure(exc, operation, repo=github.repo, workflow_id=workflow_id)
+
+
+def maintain_repository(github, dry_run):
+    operation = "read_repository"
+    try:
+        repo = github.get_object()
+        name = repo.get("full_name")
+        if (not valid_repo(name) or name.lower() != github.repo.lower() or type(repo.get("archived")) is not bool):
+            raise GitHubError("unexpected GitHub repository metadata")
+        if repo["archived"]:
+            log("workflow_maintenance_skipped_archived", repo=github.repo)
+            return
+        operation = "list_workflows"
+        workflows = list(github.collection("actions/workflows", "workflows"))
+    except GitHubError as exc:
+        maintenance_failure(exc, operation, repo=github.repo)
+        return
+    candidates = set()
+    for workflow in workflows:
+        if workflow.get("state") == INACTIVE_WORKFLOW:
+            workflow_id = workflow.get("id")
+            if positive_id(workflow_id):
+                candidates.add(workflow_id)
+            else:
+                maintenance_failure(GitHubError("invalid workflow ID"), operation, repo=github.repo)
+    for workflow_id in sorted(candidates):
+        maintain_workflow(github, workflow_id, dry_run)
+
+
+def keep_workflows_alive(subscriptions, dry_run):
+    repos = {repo for repo, events in subscriptions.items() if KEEP_WORKFLOWS_EVENT in events}
+    if not repos or not (token := github_token()):
+        return
+    include_owned = OWNER_SUBSCRIPTION in repos
+    repos.discard(OWNER_SUBSCRIPTION)
+    state = HOME / ".local/state/github-event-tasks/keep-workflows-alive"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cooldown = state / "rate-limit-until"
+    with (state / "poll.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("workflow_maintenance_already_running")
+            return
+        try:
+            retry_at = int(cooldown.read_text())
+        except (FileNotFoundError, ValueError):
+            retry_at = 0
+        if retry_at > time.time():
+            log("workflow_maintenance_deferred", retry_at=retry_at)
+            return
+        try:
+            if include_owned:
+                try:
+                    repos.update(owned_repositories(GitHub(None, token)))
+                except GitHubError as exc:
+                    maintenance_failure(exc, "list_owned_repositories")
+            for repo in sorted(repos):
+                maintain_repository(GitHub(repo, token), dry_run)
+        except GitHubError as exc:
+            # A pass stops after an authentication failure or rate limit.
+            if exc.retry_at is not None:
+                staged = cooldown.with_suffix(".tmp")
+                staged.write_text(str(exc.retry_at))
+                staged.replace(cooldown)
+
+
 def poll_subscriptions(subscriptions, socket, token):
     for repo, events in subscriptions.items():
         for event in sorted(events):
+            if event == KEEP_WORKFLOWS_EVENT:
+                continue
             handler = HANDLERS.get(event)
             if handler is None:
                 log("unsupported_event", repo=repo, event_type=event)
@@ -536,18 +729,25 @@ def github_token():
                 raise GitHubError("GitHub credential file is empty")
             return token
     except FileNotFoundError:
-        log("github_credential_unavailable")
+        log("github_credential_unavailable", reason="GitHub credential file is missing")
     except GitHubError as exc:
         log("github_credential_unavailable", reason=str(exc))
+    except (OSError, UnicodeError):
+        log("github_credential_unavailable", reason="Cannot read GitHub credential file")
     return None
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Poll for GitHub events that create native Codex chats")
-    parser.add_argument("--replay", type=Path, help="process an extracted merge conflict in a separate replay ledger")
+    parser = argparse.ArgumentParser(description="Poll GitHub event subscriptions")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replay", type=Path, help="process an extracted merge conflict in a separate replay ledger")
+    mode.add_argument("--keep-workflows-alive", action="store_true", help="maintain subscribed GitHub workflows")
+    parser.add_argument("--dry-run", action="store_true", help="show which workflows would be enabled")
     parser.add_argument("--repo", default=PHAZERVILLE, help="GitHub repository for a merge conflict replay")
     parser.add_argument("--attempt", type=int, default=1, help="run attempt for the replay fixture (default: 1)")
     args = parser.parse_args()
+    if args.dry_run and not args.keep_workflows_alive:
+        parser.error("--dry-run requires --keep-workflows-alive")
     os.umask(0o077)
     codex_home = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
     socket = codex_home / "app-server-control/app-server-control.sock"
@@ -561,7 +761,9 @@ def main():
         subscriptions = parse_subscriptions(base64.b64decode(encoded, validate=True).decode())
     except ValueError as exc:
         raise InvalidRequest("invalid encoded workspace subscriptions") from exc
-    if subscriptions:
+    if args.keep_workflows_alive:
+        keep_workflows_alive(subscriptions, args.dry_run)
+    elif subscriptions:
         poll_subscriptions(subscriptions, socket, github_token())
 
 
