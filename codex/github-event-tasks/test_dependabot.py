@@ -184,21 +184,57 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(report, "Logs unavailable for job 101.\nOther job diagnostic\n")
         self.assertEqual(self.api.get.call_count, 2)
 
-    def test_post_merge_repair_creates_a_draft_without_merging(self):
+    def test_post_merge_repair_on_task_branch_opens_one_ready_pr(self):
         self.batch.update(phase="monitoring", postmerge_failure=True, merge_sha=MERGE)
         self.api.write.side_effect = lambda method, path, data: {
-            **self.pr, "number": 1000, "draft": True,
+            **self.pr, "number": 1000, "draft": data["draft"],
             "head": {**self.pr["head"], "sha": HEAD, "ref": data["head"]},
         }
+        local_branch = "refs/heads/follow-up/fixture-webkit-copy"
+        remote = f"https://github.com/{self.api.repo}.git"
         with patch.object(dep, "git", side_effect=[
-            Mock(), Mock(stdout=MERGE), Mock(stdout=HEAD, returncode=0), Mock(returncode=0),
-            Mock(stdout="package.json\0"), Mock(),
-        ]):
+            Mock(), Mock(stdout=MERGE), Mock(stdout="", returncode=1),
+            Mock(stdout=local_branch + "\n", returncode=0), Mock(stdout=HEAD, returncode=0),
+            Mock(returncode=0), Mock(),
+        ]) as git:
+            dep.review_followup(self.api, self.batch, self.cwd)
             dep.review_followup(self.api, self.batch, self.cwd)
         method, path, payload = self.api.write.call_args.args
         self.assertEqual((method, path), ("POST", "pulls"))
-        self.assertTrue(payload["draft"])
+        self.assertFalse(payload["draft"])
+        self.assertEqual(self.api.write.call_count, 1)
+        git.assert_any_call(self.cwd, "rev-parse", "--verify", local_branch, check=False)
+        git.assert_called_with(self.cwd, "push", remote, f"{HEAD}:refs/heads/deps/repair-fixture", token=self.api.token)
         self.assertEqual(self.batch["followup_pr"], 1000)
+        self.assertTrue(self.batch["followup_ready"])
+
+    def test_legacy_draft_is_marked_ready_without_creating_another_pr(self):
+        self.batch.update(phase="monitoring", postmerge_failure=True, merge_sha=MERGE, followup_pr=1000)
+        self.api.get_object.return_value = {
+            **self.pr, "number": 1000, "draft": True, "node_id": "PR_fixture",
+            "head": {**self.pr["head"], "ref": "deps/repair-fixture"},
+        }
+        with patch.object(dep, "GitHub") as github, patch.object(dep, "git") as git:
+            github.return_value.write.return_value = {
+                "data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}},
+            }
+            dep.review_followup(self.api, self.batch, self.cwd)
+            dep.review_followup(self.api, self.batch, self.cwd)
+        github.assert_called_once_with(None, self.api.token)
+        method, path, payload = github.return_value.write.call_args.args
+        self.assertEqual((method, path), ("POST", "graphql"))
+        self.assertEqual(payload["variables"], {"id": "PR_fixture"})
+        git.assert_not_called()
+        self.api.write.assert_not_called()
+        self.assertTrue(self.batch["followup_ready"])
+
+    def test_green_rerun_still_publishes_a_committed_followup(self):
+        self.batch.update(phase="monitoring", postmerge_failure=True, merge_sha=MERGE, merge_fetched=True)
+        with (patch.object(dep, "monitor", return_value=True),
+              patch.object(dep, "review_followup") as publish):
+            dep.advance(self.db, self.api, self.batch, self.cwd, 200)
+        publish.assert_called_once_with(self.api, self.batch, self.cwd)
+        self.assertEqual(self.batch["phase"], "complete")
 
 
 class HistoryTests(unittest.TestCase):

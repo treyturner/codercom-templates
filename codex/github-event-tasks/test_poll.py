@@ -7,7 +7,45 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import dependabot
 import poll
+
+
+class PauseTests(unittest.TestCase):
+    def test_workspace_override_stops_scheduled_handlers_until_resumed(self):
+        workspace_home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(poll, "HOME", workspace_home))
+        self.enterContext(patch("os.umask"))
+        read_subscriptions = self.enterContext(patch.object(poll, "parse_subscriptions"))
+        read_dependabot_subscriptions = self.enterContext(patch.object(dependabot, "parse_subscriptions"))
+        log = self.enterContext(patch.object(poll, "log"))
+
+        with patch("sys.argv", ["github-event-tasks", "--pause"]):
+            poll.main()
+        log.assert_called_once_with("github_event_poll_override", paused=True)
+        log.reset_mock()
+
+        with patch("sys.argv", ["github-event-tasks", "--status"]):
+            poll.main()
+        log.assert_called_once_with("github_event_poll_override", paused=True)
+
+        for entry, options, name in (
+            (poll.main, [], "github_events"),
+            (poll.main, ["--keep-workflows-alive"], "keep_workflows_alive"),
+            (dependabot.main, [], "dependabot"),
+        ):
+            with self.subTest(poller=name), patch("sys.argv", ["poller", *options]):
+                log.reset_mock()
+                entry()
+                log.assert_called_once_with("github_event_poll_disabled_override", poller=name)
+        read_subscriptions.assert_not_called()
+        read_dependabot_subscriptions.assert_not_called()
+
+        log.reset_mock()
+        with patch("sys.argv", ["github-event-tasks", "--resume"]):
+            poll.main()
+        log.assert_called_once_with("github_event_poll_override", paused=False)
+        self.assertFalse(poll.polling_paused("github_events"))
 
 
 class DiscoveryTests(unittest.TestCase):

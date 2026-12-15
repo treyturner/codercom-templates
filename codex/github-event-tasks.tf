@@ -25,27 +25,34 @@ resource "coder_script" "github_event_tasks" {
   display_name       = "Poll GitHub events"
   run_on_start       = true
   start_blocks_login = false
-  cron               = "0 */5 * * * *"
+  cron               = "0 */15 * * * *"
   timeout            = 270
 
   script = <<-BASH
     #!/bin/bash
     set -eu
     umask 077
-    socket="$${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
-    [[ -S "$socket" ]] || exit 0
-    guard="$HOME/.local/lib/github-event-tasks/pr_gate.py"
-    install -d -m 700 "$(dirname "$guard")"
-    tmp=$(mktemp "$guard.XXXXXX")
-    trap 'rm -f "$tmp"' EXIT
-    cat > "$tmp" <<'GITHUB_EVENT_PR_GATE'
+    tools_dir="$HOME/.local/lib/github-event-tasks"
+    bin_dir="$HOME/.local/bin"
+    install -d -m 700 "$tools_dir"
+    mkdir -p "$bin_dir"
+    staging=$(mktemp -d "$tools_dir/.install.XXXXXX")
+    trap 'rm -f "$staging/poll.py" "$staging/pr_gate.py" "$staging/github-event-tasks"; rmdir "$staging"' EXIT
+    cat > "$staging/pr_gate.py" <<'GITHUB_EVENT_PR_GATE'
     ${file("${path.module}/github-event-tasks/pr_gate.py")}
     GITHUB_EVENT_PR_GATE
-    mv -f "$tmp" "$guard"
-    export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
-    exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script - <<'GITHUB_EVENT_POLLER'
+    cat > "$staging/poll.py" <<'GITHUB_EVENT_POLLER'
     ${file("${path.module}/github-event-tasks/poll.py")}
     GITHUB_EVENT_POLLER
+    cat > "$staging/github-event-tasks" <<'GITHUB_EVENT_CLI'
+    #!/bin/bash
+    exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script "$HOME/.local/lib/github-event-tasks/poll.py" "$@"
+    GITHUB_EVENT_CLI
+    chmod 700 "$staging/github-event-tasks"
+    mv -f "$staging/poll.py" "$staging/pr_gate.py" "$tools_dir/"
+    mv -f "$staging/github-event-tasks" "$bin_dir/"
+    export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
+    "$bin_dir/github-event-tasks"
   BASH
 }
 
@@ -76,7 +83,7 @@ resource "coder_script" "dependabot_batches" {
   display_name       = "Track Dependabot batches"
   run_on_start       = true
   start_blocks_login = false
-  cron               = "0 */5 * * * *"
+  cron               = "0 */15 * * * *"
   timeout            = 270
 
   script = <<-BASH

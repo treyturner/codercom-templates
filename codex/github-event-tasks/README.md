@@ -1,6 +1,6 @@
 # GitHub event tasks
 
-The [template](../github-event-tasks.tf) runs GitHub subscriptions through the workspace agent. Merge conflict polling runs at startup and every five minutes using the App Server and Codex identity set up by the [Codex module](../modules.tf). Workflow maintenance runs at startup and daily at 03:17 UTC.
+The [template](../github-event-tasks.tf) runs GitHub subscriptions through the workspace agent. Merge conflict polling runs at startup and every 15 minutes using the App Server and Codex identity set up by the [Codex module](../modules.tf). Workflow maintenance runs at startup and daily at 03:17 UTC.
 
 ## Configure a workspace
 
@@ -15,6 +15,18 @@ The [template](../github-event-tasks.tf) runs GitHub subscriptions through the w
 3. Turn on **GitHub event tasks** (`github_event_tasks`) and rebuild the workspace. It defaults off. To stop polling, clear the switch and rebuild.
 
 Blank lines and `#` comments are allowed. Repeated repo lines combine their event lists. The poller logs and skips unknown events and continues with supported subscriptions. Configuration and ledgers are scoped to each workspace.
+
+### Pause from the workspace CLI
+
+Run the installed command inside the workspace to pause or resume without rebuilding.
+
+```sh
+github-event-tasks --pause
+github-event-tasks --status
+github-event-tasks --resume
+```
+
+The pause override persists on the workspace home volume across restarts. Each scheduled handler logs `github_event_poll_disabled_override` with its name when it wakes up and skips a pass. A pass already underway can finish. After resuming, handlers run on their next scheduled wake or at workspace startup.
 
 ## ResolveUpstreamMergeConflict
 
@@ -61,7 +73,7 @@ uv run --script codex/github-event-tasks/poll.py --keep-workflows-alive --dry-ru
 
 ## StackDependabotUpdates
 
-This subscription is opt-in per repository. It runs at workspace startup and every five minutes. The initial policies cover the repositories below. Start with one line for a pilot.
+This subscription is opt-in per repository. It runs at workspace startup and every 15 minutes. The initial policies cover the repositories below. Start with one line for a pilot.
 
 ```text
 treyturner/beets-plugins StackDependabotUpdates
@@ -75,7 +87,7 @@ The poller snapshots verified Dependabot commits after the open set and base hav
 
 The App Server task receives links and local excerpts for failed CI attempts and can commit a repair in its checkout. The poller retests routine repairs on the same PR. After merging, it watches workflows on the merge SHA, including Pages deployment for Astro and Verify plus the downstream deployment for nurevolution.net. Merge the nurevolution.net deploy run-name change before enrolling that repository. Its deploy run name provides the triggering Verify run ID, attempt, and source SHA.
 
-For a post-merge failure, the task can prepare a local repair branch. The poller publishes eligible repairs as a draft follow-up PR. Changes to GitHub configuration stay local for review. The batch remains in monitoring until its runs pass or an operator acknowledges the outcome after resolving it separately. Remove the subscription line and rebuild the workspace to stop new polling.
+For a post-merge failure, the task commits a repair on a local branch based on `main` and leaves the branch checked out. The poller publishes the repair as a ready-for-review PR, including repairs to GitHub configuration. Follow-up PRs are merged by a maintainer. The batch remains in monitoring until its runs pass or an operator acknowledges the outcome after resolving it separately. Remove the subscription line and rebuild the workspace to stop new polling.
 
 From the repository root, preview the verified source PRs without creating branches, PRs, or tasks.
 
