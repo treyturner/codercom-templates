@@ -86,6 +86,17 @@ def log(event, **fields):
     print(json.dumps({"event": event, **fields}), flush=True)
 
 
+def pause_file():
+    return HOME / ".local/state/github-event-tasks/paused"
+
+
+def polling_paused(poller):
+    if not pause_file().exists():
+        return False
+    log("github_event_poll_disabled_override", poller=poller)
+    return True
+
+
 def positive_id(value):
     return type(value) is int and 0 < value < 2**63
 
@@ -751,6 +762,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--replay", type=Path, help="process an extracted merge conflict in a separate replay ledger")
     mode.add_argument("--keep-workflows-alive", action="store_true", help="maintain subscribed GitHub workflows")
+    mode.add_argument("--pause", action="store_true", help="pause scheduled event handlers in this workspace")
+    mode.add_argument("--resume", action="store_true", help="clear the workspace pause override")
+    mode.add_argument("--status", action="store_true", help="report the workspace pause override")
     parser.add_argument("--dry-run", action="store_true", help="show which workflows would be enabled")
     parser.add_argument("--repo", default=PHAZERVILLE, help="GitHub repository for a merge conflict replay")
     parser.add_argument("--attempt", type=int, default=1, help="run attempt for the replay fixture (default: 1)")
@@ -758,6 +772,19 @@ def main():
     if args.dry_run and not args.keep_workflows_alive:
         parser.error("--dry-run requires --keep-workflows-alive")
     os.umask(0o077)
+    if args.pause or args.resume or args.status:
+        override = pause_file()
+        if args.pause:
+            override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            override.touch(mode=0o600)
+        elif args.resume:
+            override.unlink(missing_ok=True)
+        log("github_event_poll_override", paused=override.exists())
+        return
+    if not (args.replay or args.dry_run):
+        poller = "keep_workflows_alive" if args.keep_workflows_alive else "github_events"
+        if polling_paused(poller):
+            return
     codex_home = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
     socket = codex_home / "app-server-control/app-server-control.sock"
     if args.replay:
@@ -772,7 +799,7 @@ def main():
         raise InvalidRequest("invalid encoded workspace subscriptions") from exc
     if args.keep_workflows_alive:
         keep_workflows_alive(subscriptions, args.dry_run)
-    elif subscriptions:
+    elif subscriptions and socket.is_socket():
         poll_subscriptions(subscriptions, socket, github_token())
 
 
