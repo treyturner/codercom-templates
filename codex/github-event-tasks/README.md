@@ -58,3 +58,34 @@ To preview a subscription from this repository's root, run the same handler in d
 export GITHUB_EVENT_SUBSCRIPTIONS_B64="$(printf '%s\n' 'owner/repo KeepWorkflowsAlive' | base64 -w0)"
 uv run --script codex/github-event-tasks/poll.py --keep-workflows-alive --dry-run
 ```
+
+## StackDependabotUpdates
+
+This subscription is opt-in per repository. It runs at workspace startup and every five minutes. The initial policies cover the repositories below. Start with one line for a pilot.
+
+```text
+treyturner/beets-plugins StackDependabotUpdates
+treyturner/treyturner.info-astro StackDependabotUpdates
+treyturner/nurevolution.net StackDependabotUpdates
+```
+
+Use a dedicated GitHub App installed on the repositories you enroll. Grant repository **Contents: Read/Write**, **Pull requests: Read/Write**, **Actions: Read**, **Checks: Read**, and **Commit statuses: Read**. Use **Workflows: Read/Write** for Actions reference updates. Put its numeric App ID and PEM private key in the workspace at `~/.config/github-event-tasks/dependabot-app-id` and `~/.config/github-event-tasks/dependabot-app.pem` with mode `0600`. The poller requests a short-lived installation token for each opted-in repository. Keep the existing token for the other subscriptions and read-only previews.
+
+The poller snapshots verified Dependabot commits after the open set and base have been stable for ten minutes. It creates one integration PR and one native Codex task per batch. It merges with a merge commit once the required workflows and reported checks are green for the stack head and the base and source heads still match. Routine version bumps in the supported manifests, lockfiles, and existing GitHub Actions references need only the repository's normal CI and merge rules. Broader edits stay local for review.
+
+The App Server task receives links and local excerpts for failed CI attempts and can commit a repair in its checkout. The poller retests routine repairs on the same PR. After merging, it watches workflows on the merge SHA, including Pages deployment for Astro and Verify plus the downstream deployment for nurevolution.net. Merge the nurevolution.net deploy run-name change before enrolling that repository. Its deploy run name provides the triggering Verify run ID, attempt, and source SHA.
+
+For a post-merge failure, the task can prepare a local repair branch. The poller publishes eligible repairs as a draft follow-up PR. Changes to GitHub configuration stay local for review. The batch remains in monitoring until its runs pass or an operator acknowledges the outcome after resolving it separately. Remove the subscription line and rebuild the workspace to stop new polling.
+
+From the repository root, preview the verified source PRs without creating branches, PRs, or tasks.
+
+```sh
+export GITHUB_EVENT_SUBSCRIPTIONS_B64="$(printf '%s\n' 'treyturner/beets-plugins StackDependabotUpdates' | base64 -w0)"
+uv run --script codex/github-event-tasks/dependabot.py --dry-run
+```
+
+To release a post-merge batch after separate remediation, use the same subscription configuration and pass the repository and batch ID from the Coder log.
+
+```sh
+uv run --script codex/github-event-tasks/dependabot.py --acknowledge treyturner/beets-plugins BATCH_ID
+```

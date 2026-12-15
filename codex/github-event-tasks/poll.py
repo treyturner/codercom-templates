@@ -32,6 +32,7 @@ from websockets.sync.client import unix_connect
 
 PHAZERVILLE = "treyturner/O_C-Phazerville"
 MERGE_EVENT = "ResolveUpstreamMergeConflict"
+DEPENDABOT_EVENT = "StackDependabotUpdates"
 KEEP_WORKFLOWS_EVENT = "KeepWorkflowsAlive"
 OWNER_SUBSCRIPTION = "@me"
 INACTIVE_WORKFLOW = "disabled_inactivity"
@@ -190,7 +191,7 @@ class GitHub:
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def request(self, path, limit=2_000_000, download=False, method="GET"):
+    def request(self, path, limit=2_000_000, download=False, method="GET", payload=None):
         base = "https://api.github.com"
         if self.repo is not None:
             base = f"{base}/repos/{self.repo}"
@@ -198,9 +199,13 @@ class GitHub:
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode()
         try:
             try:
-                response = self.opener.open(Request(url, headers=headers, method=method), timeout=20)
+                response = self.opener.open(Request(url, data=body, headers=headers, method=method), timeout=20)
             except HTTPError as exc:
                 with exc:
                     if download and exc.code == 302:
@@ -238,6 +243,10 @@ class GitHub:
         if not isinstance(data, dict):
             raise GitHubError("expected a GitHub API object")
         return data
+
+    def write(self, method, path, payload):
+        data, _, _ = self.request(path, method=method, payload=payload)
+        return github_json(data)
 
     def collection(self, path, key=None):
         query = "&" if "?" in path else "?"
@@ -706,7 +715,7 @@ def keep_workflows_alive(subscriptions, dry_run):
 def poll_subscriptions(subscriptions, socket, token):
     for repo, events in subscriptions.items():
         for event in sorted(events):
-            if event == KEEP_WORKFLOWS_EVENT:
+            if event in {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT}:
                 continue
             handler = HANDLERS.get(event)
             if handler is None:
