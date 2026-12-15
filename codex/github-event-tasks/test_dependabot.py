@@ -167,6 +167,23 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(app.call.call_args.args[1]["threadId"], THREAD)
         self.assertIn("/actions/runs/7/attempts/2", app.call.call_args.args[1]["input"][0]["text"])
 
+    def test_oversized_job_log_does_not_block_post_merge_failure_reporting(self):
+        self.batch.update(phase="monitoring", merge_sha=MERGE)
+        (self.cwd / ".git").mkdir()
+        run = dict(GREEN_RUN, id=7, run_attempt=2, conclusion="failure")
+        self.api.collection.side_effect = None
+        self.api.collection.return_value = [{"id": 101, "conclusion": "failure"}, {"id": 102, "conclusion": "failure"}]
+        self.api.get.side_effect = [dep.InvalidRequest("artifact exceeds size limit"), b"Other job diagnostic"]
+
+        dep.capture_failure(self.api, self.batch, self.cwd, run)
+        dep.capture_failure(self.api, self.batch, self.cwd, run)
+
+        self.assertTrue(self.batch["postmerge_failure"])
+        self.assertIn("/actions/runs/7/attempts/2", self.batch["notices"]["run-7-2"]["message"])
+        report = (self.cwd / ".git/batch-reports/run-7-2.log").read_text()
+        self.assertEqual(report, "Logs unavailable for job 101.\nOther job diagnostic\n")
+        self.assertEqual(self.api.get.call_count, 2)
+
     def test_post_merge_repair_creates_a_draft_without_merging(self):
         self.batch.update(phase="monitoring", postmerge_failure=True, merge_sha=MERGE)
         self.api.write.side_effect = lambda method, path, data: {

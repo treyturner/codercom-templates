@@ -408,7 +408,7 @@ def capture_failure(api, batch, worktree, run):
                     continue
                 try:
                     data = api.get(f"actions/jobs/{job['id']}/logs", limit=2_000_000, download=True)
-                except GitHubError:
+                except (GitHubError, InvalidRequest):
                     output.write(f"Logs unavailable for job {job['id']}.\n")
                 else:
                     output.write(data[-16000:].decode(errors="replace") + "\n")
