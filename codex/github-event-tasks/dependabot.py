@@ -214,7 +214,7 @@ def routine_diff(worktree, base):
         modes = git(worktree, "diff", "--raw", "--no-renames", "-z", base, "HEAD", "--", path).stdout
         if not modes.startswith(":100644 100644 "):
             return False
-        if path in LOCKFILES:
+        if Path(path).name in LOCKFILES:
             continue
         before = git(worktree, "show", f"{base}:{path}").stdout
         after = git(worktree, "show", f"HEAD:{path}").stdout
