@@ -1,0 +1,144 @@
+name: Build, test, and deploy templates
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  templates:
+    name: Test template (${{ matrix.template }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [agentless, claude, codex]
+    env:
+      TF_IN_AUTOMATION: "true"
+      TEMPLATE: ${{ matrix.template }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.13.5
+          terraform_wrapper: false
+      - name: Initialize and validate
+        run: |
+          terraform -chdir="$TEMPLATE" init -backend=false -input=false -no-color
+          terraform -chdir="$TEMPLATE" validate -no-color
+      - name: Plan workspace start and stop with mocked providers
+        run: |
+          mkdir -p "$TEMPLATE/ci-tests"
+          cp .github/terraform-tests/workspace.tftest.hcl "$TEMPLATE/ci-tests/"
+          terraform -chdir="$TEMPLATE" test -test-directory=ci-tests -no-color
+
+  poller:
+    name: Test GitHub event tasks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Run unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m pip install websockets==15.0.1
+          python -m unittest discover -s codex/github-event-tasks -v
+
+  deploy:
+    name: Publish Coder templates
+    needs: [templates, poller]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'treyturner/codercom-templates'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment:
+      name: coder-production
+      url: https://coder.treyturner.info
+    concurrency:
+      group: coder-production
+      cancel-in-progress: false
+    env:
+      CODER_URL: https://coder.treyturner.info
+      CODER_ORGANIZATION: coder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the deployment's Coder CLI
+        run: |
+          bin="$RUNNER_TEMP/coder-bin"
+          mkdir -p "$bin"
+          curl --fail --silent --show-error --retry 3 --max-time 120 --compressed \
+            --output "$bin/coder" "$CODER_URL/bin/coder-linux-amd64"
+          chmod +x "$bin/coder"
+          "$bin/coder" version
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+      - name: Build inactive versions and promote them
+        env:
+          CODER_SESSION_TOKEN: ${{ secrets.CODER_TOKEN }}
+        run: |
+          main_sha() {
+            git ls-remote --exit-code origin refs/heads/main | cut -f1
+          }
+
+          current=$(main_sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Skipping deployment because a newer commit is on main."
+            exit 0
+          fi
+
+          if [[ -z "$CODER_SESSION_TOKEN" ]]; then
+            echo "::error::Set CODER_TOKEN in repository secrets or the coder-production environment."
+            exit 1
+          fi
+
+          templates=(agentless claude codex)
+          version="git-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          existing=$(coder templates list --output json)
+          for template in "${templates[@]}"; do
+            if ! jq -e --arg name "$template" --arg org "$CODER_ORGANIZATION" \
+              'any(.[]; .Template.name == $name and .Template.organization_name == $org)' \
+              <<< "$existing" > /dev/null; then
+              echo "::error::Cannot find existing template $CODER_ORGANIZATION/$template."
+              exit 1
+            fi
+          done
+
+          for template in "${templates[@]}"; do
+            coder templates push --org "$CODER_ORGANIZATION" --directory "$template" \
+              --name "$version" --message "Git $GITHUB_SHA" \
+              --activate=false --ignore-lockfile --yes "$template"
+          done
+
+          current=$(main_sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Main advanced while building. Leaving $version inactive."
+            exit 0
+          fi
+
+          for template in "${templates[@]}"; do
+            coder templates versions promote --org "$CODER_ORGANIZATION" \
+              --template "$template" --template-version "$version"
+          done
+          for template in "${templates[@]}"; do
+            coder templates versions list --org "$CODER_ORGANIZATION" --output json "$template" |
+              jq -e --arg version "$version" \
+                'any(.[]; .active and .TemplateVersion.name == $version)' > /dev/null
+            echo "Active Coder template: $template/$version"
+          done
