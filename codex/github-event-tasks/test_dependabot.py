@@ -249,7 +249,9 @@ class HistoryTests(unittest.TestCase):
         remote = root / "upstream"
         remote.mkdir()
         dep.git(remote, "init", "-b", "main")
-        path = remote / "uv.lock"
+        lockfile = "plugins/nohirescd/uv.lock"
+        path = remote / lockfile
+        path.parent.mkdir(parents=True)
         path.write_text('version = "1"\n')
         dep.git(remote, "add", ".")
         dep.git(remote, "commit", "-m", "Base")
@@ -272,8 +274,9 @@ class HistoryTests(unittest.TestCase):
             self.assertFalse(dep.checkout(api, batch, stack))
             self.assertTrue(dep.git(stack, "ls-files", "-u").stdout)
             self.assertFalse(dep.checkout(api, batch, stack))
-            (stack / "uv.lock").write_text('version = "59"\n')
-            dep.git(stack, "add", "uv.lock")
+            (stack / lockfile).write_text('version = "59"\n')
+            dep.git(stack, "add", lockfile)
             dep.git(stack, "commit", "-m", "Resolve lockfile merge")
             self.assertTrue(dep.checkout(api, batch, stack))
         self.assertTrue(all(dep.ancestor(stack, source["sha"]) for source in sources))
+        self.assertTrue(dep.routine_diff(stack, base))
