@@ -111,15 +111,20 @@ def fetch_sources(api):
     return repo_id, tip
 
 
-def source_head(pr, repo_id):
+def dependabot_head(pr, repo_id):
     actor, head, base = pr.get("user") or {}, pr.get("head") or {}, pr.get("base") or {}
     number, sha = pr.get("number"), head.get("sha")
-    if (actor.get("login") == BOT and actor.get("type") == "Bot" and pr.get("state") == "open"
-            and pr.get("draft") is False and positive_id(number) and full_sha(sha)
+    if (actor.get("login") == BOT and actor.get("type") == "Bot" and positive_id(number) and full_sha(sha)
             and base.get("ref") == "main" and (base.get("repo") or {}).get("id") == repo_id
             and (head.get("repo") or {}).get("id") == repo_id
             and isinstance(head.get("ref"), str) and head["ref"].startswith("dependabot/")):
         return {"number": number, "sha": sha}
+    return None
+
+
+def source_head(pr, repo_id):
+    if pr.get("state") == "open" and pr.get("draft") is False:
+        return dependabot_head(pr, repo_id)
     return None
 
 
@@ -233,7 +238,6 @@ def routine_diff(worktree, base):
 
 
 def checkout(api, batch, worktree):
-    remote = f"https://github.com/{api.repo}.git"
     if not worktree.exists():
         worktree.mkdir(parents=True)
     if not (worktree / ".git").is_dir():
@@ -242,28 +246,40 @@ def checkout(api, batch, worktree):
         git(worktree, "init", "-b", batch["branch"])
     if git(worktree, "rev-parse", "--show-toplevel").stdout.strip() != str(worktree):
         raise InvalidRequest("unexpected batch checkout")
+    initial = batch["sources"][0]["sha"] if batch.get("direct") else batch["base"]
     if git(worktree, "rev-parse", "--verify", "HEAD", check=False).returncode:
-        git(worktree, "fetch", "--no-tags", remote, batch["base"], token=api.token)
-        git(worktree, "checkout", "--detach", batch["base"])
-    if not ancestor(worktree, batch["base"]):
-        raise InvalidRequest("batch checkout no longer contains its original base")
+        fetch_commit(api, worktree, initial)
+        git(worktree, "checkout", "--detach", initial)
+    if not ancestor(worktree, initial):
+        raise InvalidRequest("batch checkout no longer contains its initial commit")
     if git(worktree, "rev-parse", "--verify", "-q", "MERGE_HEAD", check=False).returncode == 0:
         return False
     if git(worktree, "status", "--porcelain").stdout:
         return False
+    if batch.get("direct"):
+        return include_commit(api, worktree, batch["base"], "Update Dependabot PR with main", "--ff")
     for source in batch["sources"]:
-        sha = source["sha"]
-        if ancestor(worktree, sha):
-            continue
-        git(worktree, "fetch", "--no-tags", remote, sha, token=api.token)
-        if git(worktree, "rev-parse", "FETCH_HEAD^{commit}").stdout.strip() != sha:
-            raise InvalidRequest("Git fetch returned a different source commit")
-        merge = git(worktree, "merge", "--no-ff", "-m", f"Include Dependabot PR #{source['number']}", sha, check=False)
-        if merge.returncode:
-            if git(worktree, "ls-files", "-u").stdout:
-                return False
-            raise InvalidRequest("Git could not construct the dependency batch")
+        if not include_commit(api, worktree, source["sha"], f"Include Dependabot PR #{source['number']}", "--no-ff"):
+            return False
     return True
+
+
+def fetch_commit(api, worktree, sha):
+    git(worktree, "fetch", "--no-tags", f"https://github.com/{api.repo}.git", sha, token=api.token)
+    if git(worktree, "rev-parse", "FETCH_HEAD^{commit}").stdout.strip() != sha:
+        raise InvalidRequest("Git fetch returned a different commit")
+
+
+def include_commit(api, worktree, sha, message, fast_forward):
+    if ancestor(worktree, sha):
+        return True
+    fetch_commit(api, worktree, sha)
+    merge = git(worktree, "merge", fast_forward, "-m", message, sha, check=False)
+    if merge.returncode == 0:
+        return True
+    if git(worktree, "ls-files", "-u").stdout:
+        return False
+    raise InvalidRequest("Git could not incorporate a commit into the dependency checkout")
 
 
 def ledger(path):
@@ -304,7 +320,12 @@ def freeze(db, repo, base, sources, now):
         return None
     batch = {"id": key, "branch": f"deps/batch-{key}", "base": base, "sources": sources,
              "phase": "staging", "notices": {}, "created": now}
-    notice(batch, "start", "This dependency batch is queued. Summarize its source PRs and watch for later investigations.")
+    if len(sources) == 1:
+        source, = sources
+        batch.update(direct=True, pr=source["number"], head=source["sha"], branch=None)
+        notice(batch, "start", "This is the only queued Dependabot PR. Work in its checkout and summarize the update and CI.")
+    else:
+        notice(batch, "start", "This dependency batch is queued. Summarize its source PRs and watch for later investigations.")
     save(db, batch)
     return batch
 
@@ -319,7 +340,13 @@ def pr_link(api, number):
 
 def source_is_current(api, batch):
     repo_id, tip = fetch_sources(api)
-    return tip == batch["base"] and all(
+    if tip != batch["base"]:
+        return False
+    if batch.get("direct"):
+        pr = api.get_object(f"pulls/{batch['pr']}")
+        return (source_head(pr, repo_id) == {"number": batch["pr"], "sha": batch["head"]}
+                and pr["head"]["ref"] == batch["branch"])
+    return all(
         source_head(api.get_object(f"pulls/{source['number']}"), repo_id) == source
         for source in batch["sources"]
     )
@@ -415,12 +442,12 @@ def capture_failure(api, batch, worktree, run):
     except GitHubError:
         log("dependabot_run_logs_unavailable", repo=api.repo, run=run["id"])
     url = f"https://github.com/{api.repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
-    phase = "post-merge" if batch["phase"] == "monitoring" else "stack CI"
+    phase = "post-merge" if batch["phase"] == "monitoring" else "PR CI"
     if phase == "post-merge":
         batch["postmerge_failure"] = True
     extra = (f" The merged commit is {batch['merge_sha']}. Commit the fix on a local branch starting at "
              "refs/remotes/batch-target/main and leave it checked out for PR publication."
-             if phase == "post-merge" else " Prepare a local repair on the stack.")
+             if phase == "post-merge" else " Commit any repair locally in this checkout.")
     notice(batch, key, f"Investigate the failed {phase} run {url}.{extra} Log excerpts are in .git/batch-reports/{key}.log.")
 
 
@@ -537,6 +564,69 @@ def review_followup(api, batch, worktree):
     log("dependabot_followup_pr", repo=api.repo, batch=batch["id"], pr=pr["number"])
 
 
+def observe_closed_pr(api, batch, pr, now):
+    if pr.get("merged") is None:
+        pr = api.get_object(f"pulls/{pr['number']}")
+    if pr.get("merged") is True and full_sha(pr.get("merge_commit_sha")) and pr.get("merged_at"):
+        batch.update(pr=pr["number"], phase="monitoring", merge_sha=pr["merge_commit_sha"],
+                     merged_at=pr["merged_at"], since=now)
+        notice(batch, "merged", f"PR merged as {batch['merge_sha']}. Monitoring main workflows.")
+    else:
+        batch["phase"] = "closed"
+
+
+def advance_direct(db, api, batch, worktree, now, task_busy):
+    repo_id, tip = fetch_sources(api)
+    pr = api.get_object(f"pulls/{batch['pr']}")
+    source = dependabot_head(pr, repo_id)
+    if (source is None or source["number"] != batch["pr"]
+            or batch["branch"] not in {None, pr["head"]["ref"]}):
+        batch["phase"] = "superseded"
+        notice(batch, "superseded", "The original Dependabot PR no longer matches this checkout.")
+        return
+    batch["branch"] = pr["head"]["ref"]
+    if pr.get("state") == "closed":
+        if pr.get("merged") is True and not (worktree / ".git").is_dir():
+            checkout(api, batch, worktree)
+        observe_closed_pr(api, batch, pr, now)
+        return
+    remote_head = source["sha"]
+    if remote_head == batch.get("pending_head"):
+        batch.update(head=batch.pop("pending_head"), since=now)
+    elif remote_head != batch["head"]:
+        batch["phase"] = "superseded"
+        notice(batch, "superseded", "The original Dependabot PR received an external head update.")
+        return
+    if task_busy or pr.get("state") != "open" or pr.get("draft") is not False:
+        return
+    batch["base"] = tip
+    if not checkout(api, batch, worktree):
+        notice(batch, "conflict", "Inspect Git status and resolve any merge conflicts in the original PR checkout.")
+        return
+    head = git_head(worktree)
+    if not ancestor(worktree, remote_head):
+        raise InvalidRequest("local repair does not preserve the original PR history")
+    if head == tip:
+        batch["phase"] = "complete"
+        notice(batch, "already-integrated", "Main already contains the Dependabot update.")
+        return
+    if not routine_diff(worktree, tip):
+        notice(batch, f"review-{head}", "The local changes go beyond dependency versions. Review the original PR and local diff manually.")
+        return
+    if head != remote_head:
+        batch["pending_head"] = head
+        save(db, batch)
+        ref = f"refs/heads/{batch['branch']}"
+        # The ancestry check above makes this a fast-forward. The lease also guards against a concurrent rebase.
+        git(worktree, "push", f"--force-with-lease={ref}:{remote_head}", f"https://github.com/{api.repo}.git",
+            f"{head}:{ref}", token=api.token)
+        return
+    if batch["phase"] == "staging":
+        batch.update(phase="checks", since=now)
+    if batch["notices"]["start"]["state"] == "sent":
+        merge_checked_pr(api, batch, pr, worktree, now, task_busy=False)
+
+
 def advance(db, api, batch, worktree, now, *, task_busy=False):
     if batch["phase"] == "monitoring":
         if not batch.get("merge_fetched"):
@@ -552,20 +642,16 @@ def advance(db, api, batch, worktree, now, *, task_busy=False):
         return
     if batch["phase"] in TERMINAL:
         return
+    if batch.get("direct"):
+        advance_direct(db, api, batch, worktree, now, task_busy)
+        return
 
     pr = find_pr(api, batch) if "pr" not in batch else api.get_object(f"pulls/{batch['pr']}")
     if pr is not None:
         if not tracked_pr(api, batch, pr):
             raise InvalidRequest("stored stack PR no longer matches the batch")
         if pr.get("state") == "closed":
-            if pr.get("merged") is None:
-                pr = api.get_object(f"pulls/{pr['number']}")
-            if pr.get("merged") is True and full_sha(pr.get("merge_commit_sha")) and pr.get("merged_at"):
-                batch.update(pr=pr["number"], phase="monitoring", merge_sha=pr["merge_commit_sha"],
-                             merged_at=pr["merged_at"], since=now)
-                notice(batch, "merged", f"Stack merged as {batch['merge_sha']}. Monitoring main workflows.")
-            else:
-                batch["phase"] = "closed"
+            observe_closed_pr(api, batch, pr, now)
             return
     if not source_is_current(api, batch):
         if pr is not None:
@@ -586,6 +672,10 @@ def advance(db, api, batch, worktree, now, *, task_busy=False):
     if pr["head"]["sha"] != batch["head"]:
         notice(batch, f"external-head-{pr['head']['sha']}", "The integration PR head changed outside the poller. Review and merge in GitHub.")
         return
+    merge_checked_pr(api, batch, pr, worktree, now, task_busy)
+
+
+def merge_checked_pr(api, batch, pr, worktree, now, task_busy):
     results = check_runs(api, batch, worktree, WORKFLOWS[api.repo][0],
                          event="pull_request", branch=batch["branch"], sha=batch["head"], now=now)
     if (task_busy or not all_green(results) or git_head(worktree) != batch["head"]
@@ -609,15 +699,16 @@ def advance(db, api, batch, worktree, now, *, task_busy=False):
             notice(batch, f"merge-blocked-{batch['head']}", f"GitHub rejected the merge of {pr_link(api, batch['pr'])}. Check repository rules.")
             return
         if result.get("merged") is not True:
-            notice(batch, f"merge-blocked-{batch['head']}", "GitHub did not complete the stack merge.")
+            notice(batch, f"merge-blocked-{batch['head']}", "GitHub did not complete the PR merge.")
         # Observe the merged PR on the next pass, including if the merge reply was lost.
 
 
 def batch_prompt(api, batch, key, message):
     sources = ", ".join(pr_link(api, source["number"]) for source in batch["sources"])
-    stack = pr_link(api, batch["pr"]) if "pr" in batch else "pending"
+    pr = pr_link(api, batch["pr"]) if "pr" in batch else "pending"
+    target = "Original Dependabot PR" if batch.get("direct") else "Stack PR"
     return (f"{TASK_INSTRUCTIONS}\n\nBatch {batch['id']} / {key}\nRepository: {api.repo}\n"
-            f"Source PRs: {sources}\nStack PR: {stack}\n\n{message}")
+            f"Source PRs: {sources}\n{target}: {pr}\n\n{message}")
 
 
 def live_turn(turns):

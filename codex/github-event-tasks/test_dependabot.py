@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -48,7 +49,82 @@ class BatchTests(unittest.TestCase):
                     self.assertIsNone(dep.freeze(restarted, repo, BASE, sources, 699))
                     frozen = dep.freeze(restarted, repo, BASE, sources, 700)
                     self.assertEqual(frozen["sources"], sources)
+                    self.assertEqual(frozen.get("direct", False), len(sources) == 1)
                     self.assertIsNone(dep.freeze(restarted, repo, BASE, sources, 1000))
+
+    def direct_pr(self):
+        branch = "dependabot/github_actions/routine-actions-d67bd51282"
+        dep.freeze(self.db, self.api.repo, BASE, [SOURCE], 100)
+        batch = dep.freeze(self.db, self.api.repo, BASE, [SOURCE], 700)
+        self.pr.update(number=SOURCE["number"], user={"type": "Bot", "login": dep.BOT}, body="")
+        self.pr["head"].update(sha=SOURCE["sha"], ref=branch, repo={"id": 7})
+        self.pr["base"]["repo"] = {"id": 7}
+        return batch, branch
+
+    def test_single_pr_uses_its_own_ci_and_merges_without_opening_a_stack(self):
+        batch, branch = self.direct_pr()
+        with (patch.object(dep, "fetch_sources", return_value=(7, BASE)),
+              patch.object(dep, "checkout", return_value=True),
+              patch.object(dep, "git_head", return_value=SOURCE["sha"]),
+              patch.object(dep, "ancestor", return_value=True),
+              patch.object(dep, "routine_diff", return_value=True),
+              patch.object(dep, "git", return_value=Mock(stdout="")) as git,
+              patch.object(dep, "latest_run", return_value=GREEN_RUN) as run):
+            dep.advance(self.db, self.api, batch, self.cwd, 700)
+            self.assertIn(f"Original Dependabot PR: https://github.com/{self.api.repo}/pull/{SOURCE['number']}",
+                          dep.batch_prompt(self.api, batch, "start", "Ready"))
+            self.api.write.assert_not_called()
+            batch["notices"]["start"]["state"] = "sent"
+            self.api.write.return_value = {"merged": True}
+            run.return_value = dict(GREEN_RUN, conclusion="failure")
+            with patch.object(dep, "capture_failure") as failed:
+                dep.advance(self.db, self.api, batch, self.cwd, 701)
+                self.assertTrue(failed.called)
+            self.api.write.assert_not_called()
+            run.return_value = GREEN_RUN
+            dep.advance(self.db, self.api, batch, self.cwd, 702)
+            run.assert_called_with(self.api, "codeql.yml", "pull_request", branch,
+                                   sha=SOURCE["sha"])
+            self.api.write.assert_called_once_with("PUT", f"pulls/{SOURCE['number']}/merge",
+                                                   {"sha": SOURCE["sha"], "merge_method": "merge"})
+            self.pr.update(state="closed", merged=True, merge_commit_sha=MERGE, merged_at="2026-12-15T13:00:00Z")
+            dep.advance(self.db, self.api, batch, self.cwd, 703)
+            self.assertEqual(batch["phase"], "monitoring")
+            self.assertEqual(batch["merge_sha"], MERGE)
+            self.assertFalse(any(call.args[1] == "push" for call in git.call_args_list))
+
+    def test_single_pr_reconciles_a_repair_push_after_restart(self):
+        batch, branch = self.direct_pr()
+        ref = f"refs/heads/{branch}"
+        with (patch.object(dep, "fetch_sources", return_value=(7, BASE)),
+              patch.object(dep, "checkout", return_value=True),
+              patch.object(dep, "git_head", return_value=HEAD),
+              patch.object(dep, "ancestor", return_value=True),
+              patch.object(dep, "routine_diff", return_value=True),
+              patch.object(dep, "git", side_effect=subprocess.TimeoutExpired("git push", 60)) as git):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                dep.advance(self.db, self.api, batch, self.cwd, 700)
+            git.assert_called_once_with(self.cwd, "push", f"--force-with-lease={ref}:{SOURCE['sha']}",
+                                        f"https://github.com/{self.api.repo}.git", f"{HEAD}:{ref}", token=self.api.token)
+            self.pr["head"]["sha"] = HEAD
+            with closing(dep.ledger(self.db_path)) as restarted:
+                saved = json.loads(restarted.execute("SELECT record FROM batches").fetchone()[0])
+                dep.advance(restarted, self.api, saved, self.cwd, 701)
+                self.assertEqual(saved["head"], HEAD)
+                self.assertNotIn("pending_head", saved)
+            self.assertEqual(git.call_count, 1)
+            self.api.write.assert_not_called()
+
+    def test_external_single_pr_update_never_closes_the_original(self):
+        batch, _ = self.direct_pr()
+        self.pr["head"]["sha"] = HEAD
+        with (patch.object(dep, "fetch_sources", return_value=(7, BASE)),
+              patch.object(dep, "checkout") as checkout):
+            dep.advance(self.db, self.api, batch, self.cwd, 700)
+        self.assertEqual(batch["phase"], "superseded")
+        self.assertEqual(self.pr["state"], "open")
+        self.api.write.assert_not_called()
+        checkout.assert_not_called()
 
     def test_authentic_same_repo_pr_and_verified_bot_commits_are_required(self):
         pr = {
@@ -268,9 +344,19 @@ class HistoryTests(unittest.TestCase):
         def fixture_git(path, *args, **kwargs):
             return real_git(path, *(str(remote) if arg.startswith("https://github.com/") else arg for arg in args), **kwargs)
 
+        direct = root / "direct"
+        single = {"direct": True, "branch": "dependabot/actions", "base": base,
+                  "sources": [{"number": 136, "sha": actions_head}]}
         with patch.object(dep, "git", side_effect=fixture_git):
+            self.assertTrue(dep.checkout(api, single, direct))
+            self.assertEqual(dep.git_head(direct), actions_head)
+            single["base"] = package_head
+            self.assertTrue(dep.checkout(api, single, direct))
             self.assertTrue(dep.checkout(api, batch, stack))
             self.assertTrue(dep.checkout(api, batch, stack))
+        self.assertTrue(dep.ancestor(direct, actions_head))
+        self.assertTrue(dep.ancestor(direct, package_head))
+        self.assertTrue(dep.routine_diff(direct, package_head))
         self.assertTrue(dep.ancestor(stack, actions_head))
         self.assertTrue(dep.ancestor(stack, package_head))
         self.assertTrue(dep.routine_diff(stack, base))
