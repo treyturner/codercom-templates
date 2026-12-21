@@ -365,7 +365,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.batch["phase"], "monitoring")
         self.assertNotIn("followup_merge_sha", self.batch)
         checks.assert_called_once_with(self.api, self.batch, self.cwd, dep.WORKFLOWS[self.api.repo][1],
-                                       event="push", branch="main", sha=MERGE, now=200)
+                                       event="push", branch="main", sha=MERGE, now=200, report=True)
 
     def test_repair_outside_main_never_releases_batch(self):
         repair_sha, main_sha, responses = self.merged_followup()

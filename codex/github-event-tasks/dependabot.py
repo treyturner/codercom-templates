@@ -21,7 +21,8 @@ from urllib.parse import urlencode
 
 from poll import (
     AppServer, DEPENDABOT_EVENT, GitHub, GitHubError, HOME, InvalidRequest, MODEL, POLL_ERRORS,
-    RpcError, SHA, THREAD_ID, github_token, log, parse_subscriptions, polling_paused, positive_id, unix_connect,
+    RpcError, SHA, THREAD_ID, cleanup_task, github_token, log, merged_pr_identity, parse_subscriptions,
+    polling_paused, positive_id, unix_connect,
 )
 
 BOT = "dependabot[bot]"
@@ -452,13 +453,13 @@ def capture_failure(api, batch, worktree, run):
     notice(batch, key, f"Investigate the failed {phase} run {url}.{extra} Log excerpts are in .git/batch-reports/{key}.log.")
 
 
-def check_runs(api, batch, worktree, workflows, *, event, branch, sha, now):
+def check_runs(api, batch, worktree, workflows, *, event, branch, sha, now, report=True):
     results = {}
     for workflow in workflows:
         run = latest_run(api, workflow, event, branch, sha=sha)
-        if run is None and now - batch["since"] >= MISSING:
+        if report and run is None and now - batch["since"] >= MISSING:
             notice(batch, f"missing-{event}-{sha}-{workflow}", f"Expected {event} workflow {workflow} is missing for {sha}.")
-        if run and run.get("status") == "completed" and run.get("conclusion") != "success":
+        if report and run and run.get("status") == "completed" and run.get("conclusion") != "success":
             capture_failure(api, batch, worktree, run)
         results[workflow] = run
     return results
@@ -469,10 +470,10 @@ def all_green(results):
                for run in results.values())
 
 
-def monitor(api, batch, worktree, now):
+def monitor(api, batch, worktree, now, *, report=True):
     sha = batch.get("followup_merge_sha") or batch["merge_sha"]
     results = check_runs(api, batch, worktree, WORKFLOWS[api.repo][1],
-                         event="push", branch="main", sha=sha, now=now)
+                         event="push", branch="main", sha=sha, now=now, report=report)
     if not all_green(results):
         return
     if api.repo == NUREVOLUTION:
@@ -480,21 +481,23 @@ def monitor(api, batch, worktree, now):
         jobs = list(api.collection(f"actions/runs/{verify['id']}/attempts/{verify['run_attempt']}/jobs", "jobs"))
         publish = next((job for job in jobs if job.get("name") == "publish"), None)
         if not publish or publish.get("conclusion") not in {"success", "skipped"}:
-            notice(batch, f"missing-publish-{verify['id']}-{verify['run_attempt']}",
-                   "Verify finished without a confirmed release publish or an explicit skip.")
+            if report:
+                notice(batch, f"missing-publish-{verify['id']}-{verify['run_attempt']}",
+                       "Verify finished without a confirmed release publish or an explicit skip.")
             return
         if publish["conclusion"] == "success":
             merged_at = batch.get("followup_merged_at") or batch["merged_at"]
             title = f"Deploy Verify {verify['id']}/{verify['run_attempt']} at {sha}"
             deploy = latest_run(api, "deploy.yml", "workflow_run", "main", title=title, after=merged_at)
             if not deploy:
-                if now - batch["since"] >= MISSING:
+                if report and now - batch["since"] >= MISSING:
                     notice(batch, f"missing-deploy-{verify['id']}", f"Cannot find the deploy triggered by Verify {verify['id']}.")
                 return
             if deploy.get("status") != "completed":
                 return
             if deploy.get("conclusion") != "success":
-                capture_failure(api, batch, worktree, deploy)
+                if report:
+                    capture_failure(api, batch, worktree, deploy)
                 return
     return True
 
@@ -835,6 +838,55 @@ def batch_checkout(repo, batch):
     return HOME / "dev" / f"{repo.split('/')[1]}-dependabot-{batch['id']}"
 
 
+def cleanup_batch(db, api, app, batch, worktree, state, now):
+    if any(entry["state"] != "sent" for entry in batch["notices"].values()):
+        return
+    # Recheck CI, including the tracked repair's deployment, even for an acknowledged batch.
+    snapshot = json.loads(json.dumps(batch))
+    observe_followup_merge(api, snapshot, now)
+    if not monitor(api, snapshot, worktree, now, report=False):
+        return
+    repo_id = api.get_object().get("id")
+    if not positive_id(repo_id):
+        raise InvalidRequest("unexpected cleanup repository")
+    prs = {}
+    for source in batch["sources"]:
+        pr = api.get_object(f"pulls/{source['number']}")
+        identity = dependabot_head(pr, repo_id)
+        if identity is None or identity["number"] != source["number"]:
+            raise InvalidRequest("unexpected Dependabot source PR for cleanup")
+        if not batch.get("direct") and identity != source:
+            raise InvalidRequest("Dependabot source changed before cleanup")
+        if batch.get("direct") and pr["head"]["ref"] != batch["branch"]:
+            raise InvalidRequest("unexpected direct PR branch")
+        if not merged_pr_identity(api, pr, "main"):
+            return
+        prs[pr["number"]] = pr
+    if batch["pr"] not in prs:
+        pr = api.get_object(f"pulls/{batch['pr']}")
+        if pr.get("number") != batch["pr"] or not tracked_pr(api, batch, pr):
+            raise InvalidRequest("unexpected integration PR for cleanup")
+        prs[pr["number"]] = pr
+    if prs[batch["pr"]].get("merge_commit_sha") != batch["merge_sha"]:
+        raise InvalidRequest("integration merge SHA does not match the verified batch")
+    if batch.get("followup_pr"):
+        pr = api.get_object(f"pulls/{batch['followup_pr']}")
+        if (pr.get("number") != batch["followup_pr"]
+                or not tracked_pr(api, dict(batch, branch=f"deps/repair-{batch['id']}"), pr)):
+            raise InvalidRequest("unexpected repair PR for cleanup")
+        if pr.get("state") == "open":
+            return
+        if pr.get("merged") is True:
+            if pr.get("merge_commit_sha") != snapshot.get("followup_merge_sha"):
+                return
+            prs[pr["number"]] = pr
+    if cleanup_task(api, app, batch["thread"], worktree, "main", list(prs.values()),
+                    staging=state / f"cleanup-{batch['id']}"):
+        batch["cleanup_done"] = True
+        save(db, batch)
+        log("dependabot_batch_cleaned", repo=api.repo, batch=batch["id"])
+
+
 def service_repo(api, socket, state, now):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "poll.lock").open("a") as lock:
@@ -852,7 +904,9 @@ def service_repo(api, socket, state, now):
                     batches.insert(0, active)
             backlog = [batch for batch in batches if batch is not active and batch_checkout(api.repo, batch).exists() and any(
                 entry["state"] != "sent" for entry in batch["notices"].values())]
-            if active is None and not backlog:
+            cleanup = [batch for batch in batches if batch["phase"] == "complete" and batch.get("merge_sha")
+                       and batch.get("thread") and not batch.get("cleanup_done")]
+            if active is None and not backlog and not cleanup:
                 return
             with unix_connect(str(socket), open_timeout=8) as ws:
                 app = AppServer(ws)
@@ -873,6 +927,12 @@ def service_repo(api, socket, state, now):
                     deliver_notice(db, app, api, active, worktree)
                 for batch in backlog[:1]:
                     deliver_notice(db, app, api, batch, batch_checkout(api.repo, batch))
+                for batch in cleanup:
+                    try:
+                        cleanup_batch(db, api, app, batch, batch_checkout(api.repo, batch), state, now)
+                    except (*POLL_ERRORS, subprocess.SubprocessError) as exc:
+                        reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest, RpcError)) else type(exc).__name__
+                        log("event_cleanup_pending", repo=api.repo, batch=batch["id"], reason=reason)
 
 
 def main():

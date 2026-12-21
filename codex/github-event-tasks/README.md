@@ -16,6 +16,12 @@ The [template](../github-event-tasks.tf) runs GitHub subscriptions through the w
 
 Blank lines and `#` comments are allowed. Repeated repo lines combine their event lists. The poller logs and skips unknown events and continues with supported subscriptions. Configuration and ledgers are scoped to each workspace.
 
+### Completed task cleanup
+
+Once the merge's required target-branch workflows pass and the Codex task is idle, the poller deletes the merged PR branches using their confirmed heads, removes the task-created checkout and its local merged branches, and archives the native task. Dependabot cleanup includes its merged source, integration, and tracked follow-up PRs. Upstream merge cleanup requires the subscribed workflow and all observed push workflows to pass on the exact merge commit. Workflow maintenance and local fixture replays have no task cleanup.
+
+The poller rechecks merge ancestry on the target branch and leaves a checkout with uncommitted changes, untracked files, or unmerged local refs available for review. Confirmed merged remote branches can still be removed in that case. Remote branches that have advanced since merge are preserved. Existing unrelated checkouts are outside this cleanup. Ignored build output and Codex's generated turn-diff refs inside a disposable checkout are removed with it. Recorded older completions are eligible after their target checks are reverified. Cleanup failures are logged and retried on subsequent polls, without blocking new Dependabot batches.
+
 ### Pause from the workspace CLI
 
 Run the installed command inside the workspace to pause or resume without rebuilding.

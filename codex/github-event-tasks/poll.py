@@ -13,9 +13,11 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import time
 import zipfile
 import zlib
@@ -24,7 +26,7 @@ from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from websockets.exceptions import WebSocketException
@@ -378,13 +380,149 @@ def transition(db, request, phase, thread_id=None, turn_id=None):
     log(phase, request=request["key"], run=request["run_id"], task=link, turn=turn_id)
 
 
-def git(cwd, *args, check=True):
+def git(cwd, *args, check=True, token=None):
     env = {"HOME": str(HOME), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+    options = ["-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false",
+               "-c", "credential.helper=", "-c", "http.followRedirects=false"]
+    if token:
+        env["GITHUB_EVENT_TOKEN"] = token
+        helper = ('!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" '
+                  '"$GITHUB_EVENT_TOKEN"; fi; }; f')
+        options.extend(["-c", f"credential.helper={helper}"])
     return subprocess.run(
-        ("git", "-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false", "-C", str(cwd), *args),
+        ("git", "--no-replace-objects", *options, "-C", str(cwd), *args),
         capture_output=True, text=True, errors="replace", env=env, check=check, timeout=90,
     )
+
+
+def merged_pr_identity(api, pr, base):
+    head, target = pr.get("head") or {}, pr.get("base") or {}
+    return (pr.get("state") == "closed" and pr.get("merged") is True
+            and positive_id(pr.get("number")) and target.get("ref") == base
+            and isinstance(head.get("ref"), str) and head["ref"] != base
+            and all(((side.get("repo") or {}).get("full_name") or "").lower() == api.repo.lower()
+                    for side in (head, target))
+            and all(isinstance(sha, str) and SHA.fullmatch(sha)
+                    for sha in (head.get("sha"), pr.get("merge_commit_sha"))))
+
+
+def idle_thread(app, thread_id, worktree):
+    thread = app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+    if thread["id"] != thread_id or thread["cwd"] != str(worktree):
+        raise InvalidRequest("unexpected task identity for cleanup")
+    return not any(turn.get("status") == "inProgress" for turn in thread["turns"])
+
+
+def archive_thread(app, thread_id, worktree):
+    params = {"cwd": str(worktree), "archived": True, "limit": 100}
+    archived = app.call("thread/list", params)["data"]
+    if not any(thread["id"] == thread_id for thread in archived):
+        app.call("thread/archive", {"threadId": thread_id})
+        archived = app.call("thread/list", params)["data"]
+        if not any(thread["id"] == thread_id for thread in archived):
+            raise RpcError("task archive has not been confirmed")
+
+
+def prune_task_checkout(api, worktree, base, prs, *, bare=None, staging=None, required_commits=()):
+    if not prs or not all(merged_pr_identity(api, pr, base) for pr in prs):
+        raise InvalidRequest("cleanup requires confirmed same-repository merged PRs")
+    if worktree.is_symlink():
+        raise InvalidRequest("unexpected symlink at task checkout")
+    branches = {pr["head"]["ref"]: pr["head"]["sha"] for pr in prs}
+    if len(branches) != len(prs):
+        raise InvalidRequest("ambiguous merged branch identity")
+    present = worktree.exists()
+    if bare is None:
+        if staging is None or staging.is_symlink() or (staging.exists() and (present or not staging.is_dir())):
+            raise InvalidRequest("unexpected task cleanup staging directory")
+    local_problem = None
+    if present:
+        common = git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+        expected = bare if bare is not None else worktree / ".git"
+        if (Path(common).resolve() != expected.resolve() or expected.is_symlink()
+                or git(worktree, "rev-parse", "--show-toplevel").stdout.strip() != str(worktree)):
+            raise InvalidRequest("unexpected task checkout")
+        if git(worktree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").stdout:
+            local_problem = "task checkout has local changes or untracked files"
+        git_dir = Path(git(worktree, "rev-parse", "--absolute-git-dir").stdout.strip())
+        if any((git_dir / name).exists() for name in
+               ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")):
+            local_problem = local_problem or "task checkout has an unfinished Git operation"
+        if bare is None and sum(line.startswith("worktree ") for line in
+                                git(worktree, "worktree", "list", "--porcelain").stdout.splitlines()) != 1:
+            local_problem = local_problem or "task repository has other worktrees"
+
+    with tempfile.TemporaryDirectory(prefix="github-event-cleanup-") as scratch:
+        remote_repo = Path(scratch)
+        git(remote_repo, "init", "--bare")
+        repo = bare if bare is not None else worktree
+        if not repo.exists():
+            repo = remote_repo
+        remote = f"https://github.com/{api.repo}.git"
+        git(remote_repo, "fetch", "--no-tags", "--filter=blob:none", remote, f"refs/heads/{base}", token=api.token)
+        main = git(remote_repo, "rev-parse", "FETCH_HEAD^{commit}").stdout.strip()
+
+        def integrated(sha):
+            return git(remote_repo, "merge-base", "--is-ancestor", sha, main, check=False).returncode == 0
+
+        if not all(integrated(sha) for sha in (*required_commits, *(pr["merge_commit_sha"] for pr in prs))):
+            raise InvalidRequest("merged commits are no longer on the target branch")
+
+        def safe_local(sha):
+            return sha in branches.values() or integrated(sha)
+
+        refs = [] if bare is None else [
+            f"refs/heads/{branch}" for branch in branches]
+        locals_to_remove = []
+        for line in git(repo, "for-each-ref", "--format=%(refname) %(objectname)", *refs).stdout.splitlines():
+            ref, sha = line.split()
+            if ref.startswith(("refs/remotes/", "refs/codex/turn-diffs/")):
+                continue
+            if bare is not None and ref.removeprefix("refs/heads/") not in branches:
+                continue
+            if ref == "refs/stash" or ref.startswith("refs/replace/") or not safe_local(sha):
+                local_problem = local_problem or f"task checkout retains unmerged local ref {ref}"
+                continue
+            locals_to_remove.append(ref.removeprefix("refs/heads/"))
+        if present and not safe_local(git(worktree, "rev-parse", "HEAD").stdout.strip()):
+            local_problem = local_problem or "task checkout retains an unmerged HEAD"
+
+        # A lease ensures a branch recreated or advanced after inspection is preserved.
+        for branch, sha in branches.items():
+            ref = f"refs/heads/{branch}"
+            actual = git(remote_repo, "ls-remote", "--refs", remote, ref, token=api.token).stdout.strip()
+            if not actual:
+                continue
+            if actual != f"{sha}\t{ref}":
+                local_problem = local_problem or f"remote branch {branch} advanced after merge"
+                continue
+            git(remote_repo, "push", f"--force-with-lease={ref}:{sha}", remote, f":{ref}", token=api.token)
+            log("event_branch_pruned", repo=api.repo, branch=branch)
+        if local_problem:
+            raise InvalidRequest(local_problem)
+        if bare is not None:
+            if present:
+                git(repo, "worktree", "remove", str(worktree))
+            for branch in locals_to_remove:
+                git(repo, "branch", "-D", "--", branch)
+        else:
+            # Rename the verified disposable checkout before recursive removal so retries
+            # can finish even if the filesystem failed after removing some files.
+            if present:
+                worktree.rename(staging)
+            if staging.exists():
+                shutil.rmtree(staging)
+        log("event_checkout_pruned", repo=api.repo, worktree=str(worktree))
+
+
+def cleanup_task(api, app, thread_id, worktree, base, prs, **kwargs):
+    if not THREAD_ID.fullmatch(thread_id) or not idle_thread(app, thread_id, worktree):
+        return False
+    prune_task_checkout(api, worktree, base, prs, **kwargs)
+    archive_thread(app, thread_id, worktree)
+    log("event_task_archived", repo=api.repo, task=f"codex://threads/{thread_id}")
+    return True
 
 
 def prepare_worktree(source, state, worktree, request):
@@ -537,10 +675,61 @@ def process(db, source, state, request, app, replay):
             transition(db, request, status or "running", thread_id, turn["id"])
 
 
+def trunk_ci_green(api, source, sha):
+    params = urlencode({"event": "push", "branch": source.branch, "head_sha": sha})
+    latest = {}
+    for run in api.collection(f"actions/runs?{params}", "workflow_runs"):
+        if (run.get("event") != "push" or run.get("head_branch") != source.branch
+                or run.get("head_sha") != sha or not positive_id(run.get("workflow_id"))
+                or not positive_id(run.get("id")) or not positive_id(run.get("run_attempt"))
+                or ((run.get("head_repository") or {}).get("full_name") or "").lower() != source.repo.lower()):
+            continue
+        key = run["workflow_id"]
+        previous = latest.get(key)
+        if previous is None or (run["id"], run["run_attempt"]) > (previous["id"], previous["run_attempt"]):
+            latest[key] = run
+    return (any(run.get("path", "").split("@")[0] == source.workflow for run in latest.values())
+            and all(run.get("status") == "completed" and run.get("conclusion") == "success"
+                    for run in latest.values()))
+
+
+def workspace_github(repo):
+    result = subprocess.run(["gh", "auth", "token", "--hostname", "github.com"],
+                            capture_output=True, text=True, timeout=15)
+    token = result.stdout.strip()
+    if result.returncode or not token or "\n" in token:
+        raise InvalidRequest("workspace GitHub CLI authentication unavailable for task cleanup")
+    return GitHub(repo, token)
+
+
+def cleanup_merge_request(db, source, state, request, app):
+    suffix = hashlib.sha256(request["key"].encode()).hexdigest()[:20]
+    branch = f"feat/upstream-merge-{suffix}"
+    worktree = HOME / "dev" / f"{source.repo.split('/')[1]}-conflict-{suffix}"
+    api = workspace_github(source.repo)
+    owner = source.repo.split("/")[0]
+    params = urlencode({"state": "closed", "head": f"{owner}:{branch}", "base": source.branch})
+    pulls = list(api.collection(f"pulls?{params}"))
+    if not pulls:
+        return
+    if len(pulls) != 1 or not positive_id(pulls[0].get("number")):
+        raise InvalidRequest("ambiguous conflict resolution PR")
+    pr = api.get_object(f"pulls/{pulls[0]['number']}")
+    if not merged_pr_identity(api, pr, source.branch) or pr["head"]["ref"] != branch:
+        return
+    if not trunk_ci_green(api, source, pr["merge_commit_sha"]):
+        return
+    if cleanup_task(api, app, request["thread_id"], worktree, source.branch, [pr],
+                    bare=state / "commits.git", required_commits=(request["fork_sha"], request["upstream_sha"])):
+        transition(db, request, "cleaned")
+
+
 def poll(db, source, state, socket, replay):
     requests = db.execute("SELECT * FROM requests WHERE phase IN "
                           "('queued', 'creating_thread', 'thread_ready', 'starting_turn', 'running')").fetchall()
-    if not requests:
+    finished = [] if replay else db.execute("SELECT * FROM requests WHERE thread_id IS NOT NULL "
+                                             "AND phase IN ('completed', 'interrupted', 'failed')").fetchall()
+    if not requests and not finished:
         return
     with unix_connect(str(socket), open_timeout=8) as ws:
         app = AppServer(ws)
@@ -553,6 +742,12 @@ def poll(db, source, state, socket, replay):
             except (subprocess.SubprocessError, RpcError) as exc:
                 reason = str(exc) if isinstance(exc, RpcError) else "Git command failed or timed out"
                 log("retry_request", request=request["key"], reason=reason)
+        for request in finished:
+            try:
+                cleanup_merge_request(db, source, state, request, app)
+            except (InvalidRequest, GitHubError, OSError, subprocess.SubprocessError, RpcError) as exc:
+                reason = str(exc) if isinstance(exc, (InvalidRequest, GitHubError, RpcError)) else type(exc).__name__
+                log("event_cleanup_pending", request=request["key"], reason=reason)
 
 
 def run_merge_subscription(github, socket, fixture=None, attempt=1):
