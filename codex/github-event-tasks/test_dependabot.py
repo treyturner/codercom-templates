@@ -312,6 +312,82 @@ class BatchTests(unittest.TestCase):
         publish.assert_called_once_with(self.api, self.batch, self.cwd)
         self.assertEqual(self.batch["phase"], "complete")
 
+    def merged_followup(self):
+        self.api.repo = dep.NUREVOLUTION
+        self.batch.update(phase="monitoring", postmerge_failure=True, merge_sha=MERGE,
+                          merged_at="2026-12-15T13:00:00Z", merge_fetched=True,
+                          followup_pr=1000, followup_ready=True)
+        repair_sha = "e" * 40
+        main_sha = "f" * 40
+        pr = {
+            **self.pr, "number": 1000, "state": "closed", "merged": True,
+            "merge_commit_sha": repair_sha, "merged_at": "2026-12-15T14:00:00Z",
+            "head": {"ref": "deps/repair-fixture", "repo": {"full_name": self.api.repo}},
+            "base": {"ref": "main", "repo": {"full_name": self.api.repo}},
+        }
+        responses = {
+            "pulls/1000": pr,
+            "git/ref/heads/main": {"object": {"sha": main_sha}},
+            dep.query(f"compare/{MERGE}...{repair_sha}", per_page=1, page=2): {"status": "ahead"},
+            dep.query(f"compare/{repair_sha}...{main_sha}", per_page=1, page=2): {"status": "ahead"},
+        }
+        self.api.get_object.side_effect = responses.__getitem__
+        return repair_sha, main_sha, responses
+
+    def test_merged_repair_requires_its_own_verify_and_deployment_before_releasing_batch(self):
+        repair_sha, _, _ = self.merged_followup()
+        self.api.collection.side_effect = lambda *args: iter([{"name": "publish", "conclusion": "success"}])
+        failed_deploy = dict(GREEN_RUN, id=6, conclusion="failure")
+        with (patch.object(dep, "latest_run", side_effect=[
+                  GREEN_RUN, GREEN_RUN, failed_deploy, GREEN_RUN, GREEN_RUN, GREEN_RUN]) as run,
+              patch.object(dep, "capture_failure") as failure):
+            dep.advance(self.db, self.api, self.batch, self.cwd, 200)
+            self.assertEqual(self.batch["phase"], "monitoring")
+            self.assertEqual(self.batch["merge_sha"], MERGE)
+            self.assertEqual(self.batch["followup_merge_sha"], repair_sha)
+            failure.assert_called_once_with(self.api, self.batch, self.cwd, failed_deploy)
+            dep.save(self.db, self.batch)
+            with closing(dep.ledger(self.db_path)) as restarted:
+                saved = json.loads(restarted.execute("SELECT record FROM batches").fetchone()[0])
+                dep.advance(restarted, self.api, saved, self.cwd, 201)
+            self.assertEqual(saved["phase"], "complete")
+            self.assertIn(repair_sha, saved["notices"]["complete"]["message"])
+            run.assert_any_call(self.api, "verify.yml", "push", "main", sha=repair_sha)
+            run.assert_called_with(self.api, "deploy.yml", "workflow_run", "main",
+                                   title=f"Deploy Verify 5/1 at {repair_sha}", after="2026-12-15T14:00:00Z")
+            self.api.write.assert_not_called()
+
+    def test_unmerged_repair_still_monitors_the_original_merge(self):
+        _, _, responses = self.merged_followup()
+        responses["pulls/1000"].update(state="open", merged=False)
+        with patch.object(dep, "check_runs", return_value={"verify.yml": None, "codeql.yml": GREEN_RUN}) as checks:
+            dep.advance(self.db, self.api, self.batch, self.cwd, 200)
+        self.assertEqual(self.batch["phase"], "monitoring")
+        self.assertNotIn("followup_merge_sha", self.batch)
+        checks.assert_called_once_with(self.api, self.batch, self.cwd, dep.WORKFLOWS[self.api.repo][1],
+                                       event="push", branch="main", sha=MERGE, now=200)
+
+    def test_repair_outside_main_never_releases_batch(self):
+        repair_sha, main_sha, responses = self.merged_followup()
+        responses[dep.query(f"compare/{repair_sha}...{main_sha}", per_page=1, page=2)] = {"status": "diverged"}
+        with patch.object(dep, "monitor") as monitor, self.assertRaises(dep.InvalidRequest):
+            dep.advance(self.db, self.api, self.batch, self.cwd, 200)
+        monitor.assert_not_called()
+        self.assertEqual(self.batch["phase"], "monitoring")
+        self.assertNotIn("followup_merge_sha", self.batch)
+
+    def test_terminal_batch_does_not_wake_archived_thread(self):
+        self.batch.update(phase="complete", thread=THREAD)
+        dep.notice(self.batch, "complete", "Finished")
+        (self.cwd / ".git").mkdir()
+        app = Mock()
+        app.call.return_value = {"data": [{"id": THREAD}]}
+        dep.deliver_notice(self.db, app, self.api, self.batch, self.cwd)
+        dep.deliver_notice(self.db, app, self.api, self.batch, self.cwd)
+        app.call.assert_called_once_with("thread/list", {"cwd": str(self.cwd), "archived": True, "limit": 100})
+        self.assertEqual(self.batch["notices"]["complete"]["state"], "sent")
+        self.assertEqual(self.batch["notices"]["complete"]["delivery"], "skipped_archived")
+
 
 class HistoryTests(unittest.TestCase):
     def test_workflow_ref_and_package_versions_keep_source_ancestry(self):
