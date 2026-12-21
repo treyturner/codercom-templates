@@ -445,7 +445,8 @@ def capture_failure(api, batch, worktree, run):
     phase = "post-merge" if batch["phase"] == "monitoring" else "PR CI"
     if phase == "post-merge":
         batch["postmerge_failure"] = True
-    extra = (f" The merged commit is {batch['merge_sha']}. Commit the fix on a local branch starting at "
+    merge_sha = batch.get("followup_merge_sha") or batch.get("merge_sha")
+    extra = (f" The merged commit is {merge_sha}. Commit the fix on a local branch starting at "
              "refs/remotes/batch-target/main and leave it checked out for PR publication."
              if phase == "post-merge" else " Commit any repair locally in this checkout.")
     notice(batch, key, f"Investigate the failed {phase} run {url}.{extra} Log excerpts are in .git/batch-reports/{key}.log.")
@@ -469,8 +470,9 @@ def all_green(results):
 
 
 def monitor(api, batch, worktree, now):
+    sha = batch.get("followup_merge_sha") or batch["merge_sha"]
     results = check_runs(api, batch, worktree, WORKFLOWS[api.repo][1],
-                         event="push", branch="main", sha=batch["merge_sha"], now=now)
+                         event="push", branch="main", sha=sha, now=now)
     if not all_green(results):
         return
     if api.repo == NUREVOLUTION:
@@ -482,8 +484,9 @@ def monitor(api, batch, worktree, now):
                    "Verify finished without a confirmed release publish or an explicit skip.")
             return
         if publish["conclusion"] == "success":
-            title = f"Deploy Verify {verify['id']}/{verify['run_attempt']} at {batch['merge_sha']}"
-            deploy = latest_run(api, "deploy.yml", "workflow_run", "main", title=title, after=batch["merged_at"])
+            merged_at = batch.get("followup_merged_at") or batch["merged_at"]
+            title = f"Deploy Verify {verify['id']}/{verify['run_attempt']} at {sha}"
+            deploy = latest_run(api, "deploy.yml", "workflow_run", "main", title=title, after=merged_at)
             if not deploy:
                 if now - batch["since"] >= MISSING:
                     notice(batch, f"missing-deploy-{verify['id']}", f"Cannot find the deploy triggered by Verify {verify['id']}.")
@@ -494,6 +497,37 @@ def monitor(api, batch, worktree, now):
                 capture_failure(api, batch, worktree, deploy)
                 return
     return True
+
+
+def github_ancestor(api, base, head):
+    if base == head:
+        return True
+    # A later page omits the potentially large changed-file list.
+    comparison = api.get_object(query(f"compare/{base}...{head}", per_page=1, page=2))
+    return comparison.get("status") == "ahead"
+
+
+def observe_followup_merge(api, batch, now):
+    number = batch.get("followup_pr")
+    if not number:
+        return
+    pr = api.get_object(f"pulls/{number}")
+    repair = dict(batch, branch=f"deps/repair-{batch['id']}")
+    if pr.get("number") != number or not tracked_pr(api, repair, pr):
+        raise InvalidRequest("stored follow-up PR no longer matches the batch")
+    if pr.get("merged") is not True:
+        return
+    sha, merged_at = pr.get("merge_commit_sha"), pr.get("merged_at")
+    if (pr.get("state") != "closed" or not full_sha(sha) or sha == batch["merge_sha"]
+            or not isinstance(merged_at, str) or not merged_at):
+        raise InvalidRequest("invalid merged follow-up PR")
+    main = api.get_object("git/ref/heads/main").get("object", {}).get("sha")
+    if (not full_sha(main) or not github_ancestor(api, batch["merge_sha"], sha)
+            or not github_ancestor(api, sha, main)):
+        raise InvalidRequest("main does not contain the confirmed repair and original batch")
+    if batch.get("followup_merge_sha") != sha:
+        batch.update(followup_merge_sha=sha, followup_merged_at=merged_at, followup_ready=True, since=now)
+        notice(batch, f"followup-merged-{sha}", f"Follow-up PR {pr_link(api, number)} merged as {sha}. Monitoring main workflows.")
 
 
 def followup_head(api, batch, branch, worktree):
@@ -556,6 +590,10 @@ def review_followup(api, batch, worktree):
     if not tracked_pr(api, reviewer_batch, pr):
         raise InvalidRequest("stored follow-up PR no longer matches the batch")
     if pr["state"] != "open":
+        if pr.get("merged") is None:
+            pr = api.get_object(f"pulls/{pr['number']}")
+        if pr.get("merged") is True and tracked_pr(api, reviewer_batch, pr):
+            batch.update(followup_pr=pr["number"], followup_ready=True)
         return
     if pr.get("draft") is True:
         mark_ready_for_review(api, pr)
@@ -632,13 +670,15 @@ def advance(db, api, batch, worktree, now, *, task_busy=False):
         if not batch.get("merge_fetched"):
             git(worktree, "fetch", "--no-tags", f"https://github.com/{api.repo}.git", batch["merge_sha"], token=api.token)
             batch["merge_fetched"] = True
+        observe_followup_merge(api, batch, now)
         healthy = monitor(api, batch, worktree, now)
         if not task_busy:
             review_followup(api, batch, worktree)
         if healthy and not (task_busy and batch.get("postmerge_failure")):
             batch["phase"] = "complete"
-            notice(batch, "complete", f"Post-merge checks passed for {batch['merge_sha']}. Summarize the batch and its outcome.")
-            log("dependabot_batch_complete", repo=api.repo, batch=batch["id"], merge=batch["merge_sha"])
+            sha = batch.get("followup_merge_sha") or batch["merge_sha"]
+            notice(batch, "complete", f"Post-merge checks passed for {sha}. Summarize the batch and its outcome.")
+            log("dependabot_batch_complete", repo=api.repo, batch=batch["id"], merge=sha)
         return
     if batch["phase"] in TERMINAL:
         return
@@ -737,6 +777,16 @@ def deliver_notice(db, app, api, batch, worktree):
         }},
     }
     thread_id = batch.get("thread")
+    if thread_id and batch["phase"] in TERMINAL:
+        archived = app.call("thread/list", {"cwd": str(worktree), "archived": True, "limit": 100})["data"]
+        if any(thread["id"] == thread_id for thread in archived):
+            for entry in batch["notices"].values():
+                if entry["state"] != "sent":
+                    # Keep the terminal state compatible with earlier poller versions.
+                    entry.update(state="sent", delivery="skipped_archived")
+            save(db, batch)
+            log("dependabot_archived_notices_skipped", repo=api.repo, batch=batch["id"])
+            return
     first_turn = not thread_id
     if thread_id is None:
         if batch.get("creating_thread"):
