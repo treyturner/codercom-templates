@@ -676,21 +676,27 @@ def process(db, source, state, request, app, replay):
 
 
 def trunk_ci_green(api, source, sha):
-    params = urlencode({"event": "push", "branch": source.branch, "head_sha": sha})
-    latest = {}
+    params = urlencode({"branch": source.branch, "head_sha": sha})
+    latest_push = {}
+    subscribed = None
     for run in api.collection(f"actions/runs?{params}", "workflow_runs"):
-        if (run.get("event") != "push" or run.get("head_branch") != source.branch
+        if (run.get("event") not in WORKFLOW_TRIGGERS or run.get("head_branch") != source.branch
                 or run.get("head_sha") != sha or not positive_id(run.get("workflow_id"))
                 or not positive_id(run.get("id")) or not positive_id(run.get("run_attempt"))
                 or ((run.get("head_repository") or {}).get("full_name") or "").lower() != source.repo.lower()):
             continue
-        key = run["workflow_id"]
-        previous = latest.get(key)
-        if previous is None or (run["id"], run["run_attempt"]) > (previous["id"], previous["run_attempt"]):
-            latest[key] = run
-    return (any(run.get("path", "").split("@")[0] == source.workflow for run in latest.values())
+        order = (run["id"], run["run_attempt"])
+        if run["event"] == "push":
+            key = run["workflow_id"]
+            previous = latest_push.get(key)
+            if previous is None or order > (previous["id"], previous["run_attempt"]):
+                latest_push[key] = run
+        if (isinstance(run.get("path"), str) and run["path"].split("@")[0] == source.workflow
+                and (subscribed is None or order > (subscribed["id"], subscribed["run_attempt"]))):
+            subscribed = run
+    return (subscribed is not None
             and all(run.get("status") == "completed" and run.get("conclusion") == "success"
-                    for run in latest.values()))
+                    for run in (subscribed, *latest_push.values())))
 
 
 def workspace_github(repo):

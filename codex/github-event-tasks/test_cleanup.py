@@ -192,12 +192,29 @@ class CompletionTests(unittest.TestCase):
         run = {"id": 1, "run_attempt": 1, "workflow_id": 2, "event": "push", "head_branch": source.branch,
                "head_sha": sha, "head_repository": {"full_name": source.repo}, "path": source.workflow,
                "status": "completed", "conclusion": "success"}
-        api.collection.return_value = [dict(run, event="schedule")]
+        api.collection.return_value = [dict(run, event="pull_request")]
         self.assertFalse(poll.trunk_ci_green(api, source, sha))
+        for event in ("schedule", "workflow_dispatch"):
+            api.collection.return_value = [dict(run, event=event)]
+            self.assertTrue(poll.trunk_ci_green(api, source, sha))
+            api.collection.return_value = [dict(run, event=event, head_sha="b" * 40)]
+            self.assertFalse(poll.trunk_ci_green(api, source, sha))
         api.collection.return_value = [run, dict(run, run_attempt=2, conclusion="failure")]
         self.assertFalse(poll.trunk_ci_green(api, source, sha))
         api.collection.return_value = [run, dict(run, run_attempt=2, conclusion="success")]
         self.assertTrue(poll.trunk_ci_green(api, source, sha))
+
+        schedule = dict(run, id=2, event="schedule")
+        other_push = dict(run, id=3, workflow_id=3, path=".github/workflows/test.yml", conclusion="failure")
+        api.collection.return_value = [schedule, other_push]
+        self.assertFalse(poll.trunk_ci_green(api, source, sha))
+        api.collection.return_value = [schedule, other_push, dict(other_push, run_attempt=2, conclusion="success")]
+        self.assertTrue(poll.trunk_ci_green(api, source, sha))
+        api.collection.return_value = [dict(run, conclusion="failure"), schedule]
+        self.assertFalse(poll.trunk_ci_green(api, source, sha))
+        api.collection.return_value = [run, dict(schedule, conclusion="failure")]
+        self.assertFalse(poll.trunk_ci_green(api, source, sha))
+        api.collection.assert_called_with(f"actions/runs?branch={source.branch}&head_sha={sha}", "workflow_runs")
 
     def test_dependabot_cleanup_requires_green_trunk_and_includes_original_pr(self):
         with tempfile.TemporaryDirectory() as scratch, closing(dependabot.ledger(Path(scratch) / "ledger")) as db:
