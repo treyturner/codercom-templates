@@ -85,6 +85,7 @@ This subscription is opt-in per repository. It runs at workspace startup and eve
 treyturner/beets-plugins StackDependabotUpdates
 treyturner/treyturner.info-astro StackDependabotUpdates
 treyturner/nurevolution.net StackDependabotUpdates
+lowerduckpond-net/lowerduckpond.net StackDependabotUpdates
 ```
 
 Use a dedicated GitHub App installed on the repositories you enroll. Grant repository **Contents: Read/Write**, **Pull requests: Read/Write**, **Actions: Read**, **Checks: Read**, and **Commit statuses: Read**. Use **Workflows: Read/Write** for Actions reference updates. Put its numeric App ID and PEM private key in the workspace at `~/.config/github-event-tasks/dependabot-app-id` and `~/.config/github-event-tasks/dependabot-app.pem` with mode `0600`. The poller requests a short-lived installation token for each opted-in repository. Keep the existing token for the other subscriptions and read-only previews.
@@ -99,6 +100,19 @@ From the repository root, preview the verified source PRs without creating branc
 
 ```sh
 export GITHUB_EVENT_SUBSCRIPTIONS_B64="$(printf '%s\n' 'treyturner/beets-plugins StackDependabotUpdates' | base64 -w0)"
+uv run --script codex/github-event-tasks/dependabot.py --dry-run
+```
+
+### Lower Duck Pond maintenance
+
+Add `lowerduckpond-net/lowerduckpond.net StackDependabotUpdates` to the workspace subscriptions and rebuild after the template ships. Install the existing GitHub App on the `lowerduckpond-net` organization with access to this repository. The handler uses its existing App ID and private key to mint a repository-only installation token with Contents, Pull requests and Workflows write access, and Actions, Checks, Commit statuses and Metadata read access. The dry run uses a read-only installation token from the same App.
+
+LDP requires CI and CodeQL on the PR head and its merge on `main`. The repository's strict default-branch rules also require the Gate and Analyze Python checks. Include the PR-only infrastructure speculative plan when the frozen PR diff touches `uv.lock`, root `pyproject.toml`, `.github/workflows/infrastructure.yml`, `scripts/assert_opentofu_plan.py`, `infra/opentofu/**`, or `tools/m3-archive-qualification/**`. The plan uses example inputs and isolated local state. Missing or failing applicable checks block automatic merge. The handler never dispatches workflows or requires production infrastructure. Scheduled link and credential-cleanup jobs and manual production operations are outside the dependency gates.
+
+Automatic updates cover root uv lock changes using the existing PyPI and workspace sources, including increases in the integer lockfile revision, version constraints in the existing uv workspace manifests, pinned GitHub Actions and pre-commit revisions, provider constraints and lock metadata in the configured OpenTofu directories, and the existing archive test Dockerfile's base image reference. Python and OpenTofu constraints must preserve their operator shape and wildcard or compatible-release precision. Minimum versions may increase and upper limits may be raised. Lowering a minimum, changing a minimum with ambiguous nonnumeric ordering, dropping existing pins, changing dependency sources, or changing hook commands, workflow logic, infrastructure topology or security policy requires review. The task is limited to dormant dependency maintenance and focused local checks, using the existing CI results. It opens follow-up repairs for human review when appropriate.
+
+```sh
+export GITHUB_EVENT_SUBSCRIPTIONS_B64="$(printf '%s\n' 'lowerduckpond-net/lowerduckpond.net StackDependabotUpdates' | base64 -w0)"
 uv run --script codex/github-event-tasks/dependabot.py --dry-run
 ```
 
