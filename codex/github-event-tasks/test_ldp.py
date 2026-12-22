@@ -112,6 +112,51 @@ class PolicyTests(unittest.TestCase):
 
 
 class DependencyDiffTests(unittest.TestCase):
+    def test_python_dependency_constraints_keep_their_operator_shape(self):
+        path = "tools/m3-qualification/pyproject.toml"
+        template = '[project]\nname = "qualification"\ndependencies = ["rfc8785{}"]\n'
+        for old, new, allowed in (
+            ("==0.1.4", "==0.1.5", True),
+            ("==0.1.4", "", False),
+            ("==0.1.4", ">=0", False),
+            ("==0.1.4", "==0.1.*", False),
+            ("==0.1.*", "==0.*", False),
+            (">=0.1,<1", "<2,>=0.2", True),
+            (">=0.1,<1", ">=0.2", False),
+            ("~=0.1.4", "~=0.2", False),
+            ("~=0.1.4", "~=0.2.0", True),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(dep.ldp_versions_only(path, template.format(old), template.format(new)), allowed)
+        before, after = template.format("==0.1.4"), template.format("")
+        self.assertTrue(dep.pyproject_versions_only(before, after))
+        for table in ("[project.optional-dependencies]", "[dependency-groups]"):
+            before = f'{table}\nchecks = ["rfc8785==0.1.4"]\n'
+            self.assertFalse(dep.ldp_versions_only(path, before, before.replace("==0.1.4", "")))
+            self.assertTrue(dep.ldp_versions_only(path, before, before.replace("0.1.4", "0.1.5")))
+
+    def test_opentofu_exact_and_range_constraints_preserve_shape(self):
+        path = "infra/opentofu/environments/production/versions.tf"
+        template = ('terraform {{\n  required_providers {{\n    cloudflare = {{\n'
+                    '      source  = "cloudflare/cloudflare"\n      version = "{}"\n    }}\n  }}\n}}\n')
+        for old, new, allowed in (
+            ("5.29.0", "5.30.0", True),
+            ("= 5.29.0", "5.30.0", True),
+            ("5.29.0", ">= 0", False),
+            (">= 5.29.0, < 6.0.0", ">= 5.30.0, < 6.0.0", True),
+            (">= 5.29.0, < 6.0.0", ">= 5.30.0", False),
+            ("~> 5.29.0", "~> 5.30", False),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(dep.ldp_versions_only(path, template.format(old), template.format(new)), allowed)
+        lock = ('provider "registry.opentofu.org/cloudflare/cloudflare" {\n'
+                '  version     = "5.29.0"\n  constraints = "5.29.0"\n'
+                f'  hashes = [\n    "zh:{"a"*64}",\n  ]\n}}\n')
+        lock_path = "infra/opentofu/environments/production/.terraform.lock.hcl"
+        self.assertTrue(dep.ldp_versions_only(lock_path, lock, lock.replace("5.29.0", "5.30.0")))
+        self.assertFalse(dep.ldp_versions_only(lock_path, lock, lock.replace('constraints = "5.29.0"', 'constraints = ">= 0"')))
+        self.assertFalse(dep.ldp_versions_only(lock_path, lock, lock.replace('  constraints = "5.29.0"\n', "")))
+
     def test_nested_manifest_is_ldp_only_and_requires_an_ordinary_file(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -181,6 +226,15 @@ sdist = {{ url = "https://files.pythonhosted.org/packages/old/wcmatch-11.2.tar.g
         self.assertFalse(dep.ldp_versions_only("uv.lock", before, after.replace("pypi.org", "example.org")))
         self.assertFalse(dep.ldp_versions_only("uv.lock", before, after.replace("files.pythonhosted.org", "example.org")))
         self.assertFalse(dep.ldp_versions_only("uv.lock", before, after.replace("==3.14.*", "==3.15.*")))
+        # LDP's PRs 254, 255 and 257 upgraded uv metadata revision 3 to 5.
+        old_revision = before.replace("revision = 5", "revision = 3")
+        self.assertTrue(dep.ldp_versions_only("uv.lock", old_revision, after))
+        self.assertTrue(dep.ldp_versions_only("uv.lock", old_revision, before))
+        self.assertFalse(dep.ldp_versions_only("uv.lock", before, old_revision))
+        for revision in ('"5"', "5.0", "true"):
+            self.assertFalse(dep.ldp_versions_only("uv.lock", old_revision, after.replace("revision = 5", f"revision = {revision}")))
+        self.assertFalse(dep.ldp_versions_only("uv.lock", old_revision, after.replace("version = 1", "version = 2")))
+        self.assertFalse(dep.ldp_versions_only("uv.lock", old_revision, after.replace("revision = 5\n", "")))
 
 
 class InstallationTests(unittest.TestCase):
