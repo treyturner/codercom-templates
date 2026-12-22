@@ -267,6 +267,51 @@ def constraint_shape(value, specifier, implicit_operator=""):
     return tuple(sorted(shape))
 
 
+def numeric_release(version):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+        return None
+    parts = [int(part) for part in version.split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def lower_bounds(value, specifier):
+    bounds = {}
+    if value is None:
+        return bounds
+    for clause in value.split(","):
+        match = specifier.fullmatch(clause.strip())
+        if not match:
+            return None
+        operator, version = match.groups()
+        if operator == "==" and version.endswith(".*"):
+            bounds.setdefault("wildcard", []).append(version[:-2])
+        elif operator in {">", ">=", "~=", "~>"}:
+            bounds.setdefault(operator, []).append(version)
+    return bounds
+
+
+def minimums_preserved(before, after, specifier):
+    old, new = lower_bounds(before, specifier), lower_bounds(after, specifier)
+    if old is None or new is None or old.keys() != new.keys():
+        return False
+    for operator, previous in old.items():
+        updated = new[operator]
+        if sorted(previous) == sorted(updated):
+            continue
+        old_releases = [numeric_release(version) for version in previous]
+        new_releases = [numeric_release(version) for version in updated]
+        # Stable dotted releases have an unambiguous ordering. Changed
+        # prerelease or otherwise nonnumeric bounds require review.
+        if (len(old_releases) != len(new_releases)
+                or None in old_releases or None in new_releases
+                or any(new_version < old_version
+                       for old_version, new_version in zip(sorted(old_releases), sorted(new_releases)))):
+            return False
+    return True
+
+
 def requirements_only(old, new, *, preserve_constraints=False):
     if not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new):
         return False
@@ -279,7 +324,8 @@ def requirements_only(old, new, *, preserve_constraints=False):
             return False
         if preserve_constraints:
             old_shape = constraint_shape(old_match[2], PY_SPECIFIER)
-            if old_shape is None or old_shape != constraint_shape(new_match[2], PY_SPECIFIER):
+            if (old_shape is None or old_shape != constraint_shape(new_match[2], PY_SPECIFIER)
+                    or not minimums_preserved(old_match[2], new_match[2], PY_SPECIFIER)):
                 return False
     return True
 
@@ -347,6 +393,15 @@ def preserve_lock_constraint(match):
     return match[0] if shape is None else f"{match[1]}{shape}}}"
 
 
+def tofu_versions_only(before, after, pattern, normalize):
+    if pattern.sub(normalize, before) != pattern.sub(normalize, after):
+        return False
+    previous, updated = list(pattern.finditer(before)), list(pattern.finditer(after))
+    return len(previous) == len(updated) and all(
+        minimums_preserved(old[2], new[2], TOFU_SPECIFIER) for old, new in zip(previous, updated)
+    )
+
+
 def ldp_versions_only(path, before, after):
     if path == "uv.lock":
         return ldp_uv_lock_versions_only(before, after)
@@ -358,9 +413,9 @@ def ldp_versions_only(path, before, after):
         return PRECOMMIT_REF.sub(preserve_reference_kind, before) == PRECOMMIT_REF.sub(preserve_reference_kind, after)
     if str(Path(path).parent) in LDP_TOFU_ROOTS:
         if Path(path).name == "versions.tf":
-            return TOFU_PROVIDER_VERSION.sub(preserve_provider_constraint, before) == TOFU_PROVIDER_VERSION.sub(preserve_provider_constraint, after)
+            return tofu_versions_only(before, after, TOFU_PROVIDER_VERSION, preserve_provider_constraint)
         if Path(path).name == ".terraform.lock.hcl":
-            return TOFU_LOCK_BLOCK.sub(preserve_lock_constraint, before) == TOFU_LOCK_BLOCK.sub(preserve_lock_constraint, after)
+            return tofu_versions_only(before, after, TOFU_LOCK_BLOCK, preserve_lock_constraint)
     if path == "tools/m3-archive-qualification/Dockerfile.minio-tests":
         return DOCKER_BASE.sub(preserve_image_kind, before) == DOCKER_BASE.sub(preserve_image_kind, after)
     return False

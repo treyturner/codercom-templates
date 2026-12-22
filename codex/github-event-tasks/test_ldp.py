@@ -112,6 +112,44 @@ class PolicyTests(unittest.TestCase):
 
 
 class DependencyDiffTests(unittest.TestCase):
+    def test_range_minimums_cannot_decrease_but_upper_limits_may_increase(self):
+        template = '[dependency-groups]\ndev = ["ruff{}"]\n'
+        for previous, updated, allowed in (
+            (">=0.16.3,<0.17", ">=0,<99", False),
+            (">=0.16.3,<0.17", ">=0.16.3,<0.18", True),
+            (">=0.16.3,<0.17", ">=0.16.4,<0.18", True),
+            (">1.10,<2", ">1.9,<3", False),
+            (">=1.9,<2", ">=1.10,<3", True),
+            (">=1.0.0,<2", "<3,>=1", True),
+            ("~=1.3.0", "~=1.2.0", False),
+            ("==1.3.*", "==1.2.*", False),
+            ("==1.3.*", "==1.4.*", True),
+            (">=1.0rc1,<2", ">=1.0rc1,<3", True),
+            (">=1.0,<2", ">=1.0rc1,<3", False),
+        ):
+            with self.subTest(previous=previous, updated=updated):
+                self.assertEqual(dep.ldp_versions_only("pyproject.toml", template.format(previous),
+                                                       template.format(updated)), allowed)
+        self.assertTrue(dep.pyproject_versions_only(template.format(">=0.16.3,<0.17"), template.format(">=0,<99")))
+
+    def test_opentofu_range_minimums_cannot_decrease(self):
+        provider = ('terraform {\n  required_providers {\n    digitalocean = {\n'
+                    '      source  = "digitalocean/digitalocean"\n'
+                    '      version = ">= 2.100.0, < 3.0.0"\n    }\n  }\n}\n')
+        lock = ('provider "registry.opentofu.org/digitalocean/digitalocean" {\n'
+                '  version     = "2.106.0"\n  constraints = ">= 2.100.0, < 3.0.0"\n'
+                f'  hashes = [\n    "zh:{"a"*64}",\n  ]\n}}\n')
+        for path, before in (
+            ("infra/opentofu/environments/production/versions.tf", provider),
+            ("infra/opentofu/environments/production/.terraform.lock.hcl", lock),
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(dep.ldp_versions_only(path, before, before.replace("2.100.0, < 3.0.0", "0, < 99")))
+                self.assertTrue(dep.ldp_versions_only(path, before, before.replace("< 3.0.0", "< 4.0.0")))
+                self.assertTrue(dep.ldp_versions_only(path, before, before.replace("2.100.0", "2.101.0")))
+                compatible = before.replace(">= 2.100.0, < 3.0.0", "~> 2.100.0")
+                self.assertFalse(dep.ldp_versions_only(path, compatible, compatible.replace("2.100.0", "2.99.0")))
+
     def test_python_dependency_constraints_keep_their_operator_shape(self):
         path = "tools/m3-qualification/pyproject.toml"
         template = '[project]\nname = "qualification"\ndependencies = ["rfc8785{}"]\n'
