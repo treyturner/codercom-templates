@@ -19,6 +19,8 @@ GREEN_RUN = {"id": 5, "run_attempt": 1, "status": "completed", "conclusion": "su
 
 class BatchTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(dep, "repository_actions_enabled", return_value=None))
+        self.enterContext(patch.object(dep, "workflow_issue", return_value=None))
         self.cwd = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db_path = self.cwd / "ledger.sqlite3"
         self.db = self.enterContext(closing(dep.ledger(self.db_path)))
@@ -126,6 +128,21 @@ class BatchTests(unittest.TestCase):
         self.api.write.assert_not_called()
         checkout.assert_not_called()
 
+    def test_paused_single_pr_reconciles_a_new_base_without_replacing_task(self):
+        batch, _ = self.direct_pr()
+        batch.update(phase="checks", thread=THREAD,
+                     ci_pauses={"workflows": {"sha": SOURCE["sha"], "reasons": ["No exact-head run"]}})
+        with (patch.object(dep, "fetch_sources", return_value=(7, MERGE)),
+              patch.object(dep, "checkout", return_value=False),
+              patch.object(dep, "check_pr_ci") as check):
+            dep.advance(self.db, self.api, batch, self.cwd, 700)
+        self.assertEqual(batch["base"], MERGE)
+        self.assertFalse(batch.get("ci_pauses"))
+        self.assertEqual(batch["thread"], THREAD)
+        self.assertIn("conflict", batch["notices"])
+        check.assert_not_called()
+        self.api.write.assert_not_called()
+
     def test_authentic_same_repo_pr_and_verified_bot_commits_are_required(self):
         pr = {
             "number": 136, "state": "open", "draft": False,
@@ -153,7 +170,8 @@ class BatchTests(unittest.TestCase):
               patch.object(dep, "latest_run", side_effect=[
                   None, GREEN_RUN, dict(GREEN_RUN, conclusion="failure"), GREEN_RUN, GREEN_RUN, GREEN_RUN])):
             dep.advance(self.db, self.api, self.batch, self.cwd, 4000)
-            self.assertIn(f"missing-pull_request-{HEAD}-ci.yml", self.batch["notices"])
+            self.assertIn("No exact-head run for ci.yml", self.batch["ci_pauses"]["workflows"]["reasons"][0])
+            self.assertEqual(self.batch["notices"], {})
             self.api.write.assert_not_called()
             dep.advance(self.db, self.api, self.batch, self.cwd, 4010)
             failure.assert_called_once()
@@ -259,6 +277,21 @@ class BatchTests(unittest.TestCase):
         report = (self.cwd / ".git/batch-reports/run-7-2.log").read_text()
         self.assertEqual(report, "Logs unavailable for job 101.\nOther job diagnostic\n")
         self.assertEqual(self.api.get.call_count, 2)
+
+    def test_cancelled_deployment_holds_without_waking_repair_task(self):
+        self.api.repo = dep.NUREVOLUTION
+        self.batch.update(phase="monitoring", merge_sha=MERGE, merged_at="2026-12-15T13:00:00Z")
+        self.api.collection.side_effect = lambda *args: iter([{"name": "publish", "conclusion": "success"}])
+        with (patch.object(dep, "check_runs", return_value={"verify.yml": GREEN_RUN, "codeql.yml": GREEN_RUN}),
+              patch.object(dep, "latest_run", return_value=dict(GREEN_RUN, conclusion="cancelled")) as run,
+              patch.object(dep, "capture_failure") as repair):
+            self.assertFalse(dep.monitor(self.api, self.batch, self.cwd, 200))
+            self.assertIn("deployment", self.batch["ci_pauses"])
+            self.assertEqual(self.batch["notices"], {})
+            run.return_value = GREEN_RUN
+            self.assertTrue(dep.monitor(self.api, self.batch, self.cwd, 201))
+            self.assertFalse(self.batch["ci_pauses"])
+            repair.assert_not_called()
 
     def test_post_merge_repair_on_task_branch_opens_one_ready_pr(self):
         self.batch.update(phase="monitoring", postmerge_failure=True, merge_sha=MERGE)

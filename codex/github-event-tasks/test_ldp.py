@@ -9,93 +9,42 @@ import dependabot as dep
 BASE = "a" * 40
 HEAD = "b" * 40
 LDP_CI = ("ci.yml", "codeql.yml")
+LDP_CHECKS = [
+    {"name": name, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}
+    for name in ("Gate", "Analyze Python")
+]
 
 
 class PolicyTests(unittest.TestCase):
-    def test_pr_path_filters_use_the_frozen_head(self):
-        batch = {"base": BASE, "head": HEAD}
-        cases = {
-            "uv.lock": True,
-            "pyproject.toml": True,
-            ".github/workflows/infrastructure.yml": True,
-            "infra/opentofu/bootstrap-state/.terraform.lock.hcl": True,
-            "scripts/assert_opentofu_plan.py": True,
-            "tools/m3-archive-qualification/Dockerfile.minio-tests": True,
-            ".pre-commit-config.yaml": False,
-            ".github/workflows/codeql.yml": False,
-            "services/control-plane/pyproject.toml": False,
-            "infra/opentofu-other/versions.tf": False,
-        }
-        for path, needs_plan in cases.items():
-            with self.subTest(path=path), patch.object(dep, "git", return_value=Mock(stdout=path + "\0")) as git:
-                expected = (*LDP_CI, "infrastructure.yml") if needs_plan else LDP_CI
-                self.assertEqual(dep.pr_workflows(dep.LDP, batch, Path("/fixture")), expected)
-                git.assert_called_once_with(Path("/fixture"), "diff", "--name-only", "--no-renames", "-z",
-                                            f"{BASE}...{HEAD}")
-        with patch.object(dep, "git") as git:
-            self.assertEqual(dep.pr_workflows("treyturner/nurevolution.net", batch, Path("/fixture")),
-                             ("verify.yml", "codeql.yml"))
-            git.assert_not_called()
-
-    def test_speculative_plan_blocks_merge_only_when_applicable(self):
+    def test_pr_ci_only_requires_ci_and_codeql(self):
         api = Mock(repo=dep.LDP)
-        batch = {"base": BASE, "head": HEAD, "branch": "dependabot/uv/wcmatch-13.0",
+        api.get_object.side_effect = lambda path: {"state": "active"} if path.startswith("actions/workflows/") else {}
+        batch = {"id": "fixture", "base": BASE, "head": HEAD, "branch": "dependabot/uv/wcmatch-13.0",
                  "pr": 309, "since": 0, "notices": {}}
         pr = {"mergeable": True}
-        plan_result = None
-        plan_job = "success"
-        production_job = "skipped"
 
         def collection(path, key):
             if path.startswith("actions/workflows/"):
-                workflow = path.split("/")[2]
-                if workflow == "infrastructure.yml" and plan_result is None:
-                    return iter([])
-                conclusion = plan_result if workflow == "infrastructure.yml" else "success"
+                self.assertIn(path.split("/")[2], LDP_CI)
                 return iter([{"id": 11, "run_attempt": 1, "event": "pull_request",
                               "head_branch": batch["branch"], "head_sha": HEAD,
                               "head_repository": {"full_name": dep.LDP}, "status": "completed",
-                              "conclusion": conclusion}])
-            if path.startswith("actions/runs/"):
-                return iter([
-                    {"name": "Speculative pull-request plan", "status": "completed", "conclusion": plan_job},
-                    {"name": "Production plan", "status": "completed", "conclusion": production_job},
-                    {"name": "Production apply", "status": "completed", "conclusion": "skipped"},
-                ])
-            return iter([])
+                              "conclusion": "success"}])
+            return iter(LDP_CHECKS if key == "check_runs" else [])
 
         api.collection.side_effect = collection
         api.write.return_value = {"merged": True}
-        with (patch.object(dep, "git") as git, patch.object(dep, "git_head", return_value=HEAD),
-              patch.object(dep, "source_is_current", return_value=True),
-              patch.object(dep, "capture_failure")):
-            git.side_effect = lambda cwd, *args: Mock(stdout="uv.lock\0" if args[0] == "diff" else "")
+        with (patch.object(dep, "git", return_value=Mock(stdout="")),
+              patch.object(dep, "git_head", return_value=HEAD),
+              patch.object(dep, "source_is_current", return_value=True)):
             dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 100, False)
-            api.write.assert_not_called()
-            plan_result = "failure"
-            dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 101, False)
-            api.write.assert_not_called()
-            plan_result = "success"
-            plan_job = "skipped"
-            dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 102, False)
-            api.write.assert_not_called()
-            plan_job = "success"
-            production_job = "success"
-            dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 102, False)
-            api.write.assert_not_called()
-            production_job = "skipped"
-            dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 102, False)
-            api.write.assert_called_once_with("PUT", "pulls/309/merge", {"sha": HEAD, "merge_method": "merge"})
-            api.write.reset_mock()
-            api.collection.reset_mock()
-            git.side_effect = lambda cwd, *args: Mock(stdout=".pre-commit-config.yaml\0" if args[0] == "diff" else "")
-            dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 103, False)
-            api.write.assert_called_once()
-            self.assertFalse(any("infrastructure.yml" in call.args[0] for call in api.collection.call_args_list))
+        api.write.assert_called_once_with("PUT", "pulls/309/merge", {"sha": HEAD, "merge_method": "merge"})
+        self.assertFalse(any("infrastructure.yml" in call.args[0] for call in api.collection.call_args_list))
 
     def test_main_monitor_ignores_manual_and_scheduled_workflows(self):
         api = Mock(repo=dep.LDP)
-        batch = {"merge_sha": HEAD, "since": 0, "notices": {}}
+        batch = {"id": "fixture", "merge_sha": HEAD, "since": 0, "notices": {}}
+        api.collection.side_effect = lambda *args: iter(LDP_CHECKS)
         with patch.object(dep, "check_runs", return_value={
             workflow: {"status": "completed", "conclusion": "success"} for workflow in LDP_CI
         }) as check:
@@ -151,7 +100,7 @@ class DependencyDiffTests(unittest.TestCase):
                 self.assertFalse(dep.ldp_versions_only(path, compatible, compatible.replace("2.100.0", "2.99.0")))
 
     def test_python_dependency_constraints_keep_their_operator_shape(self):
-        path = "tools/m3-qualification/pyproject.toml"
+        path = "services/control-plane/pyproject.toml"
         template = '[project]\nname = "qualification"\ndependencies = ["rfc8785{}"]\n'
         for old, new, allowed in (
             ("==0.1.4", "==0.1.5", True),
@@ -236,9 +185,6 @@ class DependencyDiffTests(unittest.TestCase):
             ("infra/opentofu/bootstrap-state/.terraform.lock.hcl", lock,
              lock.replace("2.106.0", "2.109.0", 1).replace("a"*64, "b"*64),
              (lock.replace("digitalocean/digitalocean", "other/digitalocean"), lock + lock.replace("digitalocean", "other"))),
-            ("tools/m3-archive-qualification/Dockerfile.minio-tests", docker, docker.replace("a"*64, "b"*64),
-             (docker.replace("python@", "alpine@"), docker.replace("@sha256:" + "a"*64, ":3.14"),
-              docker.replace("install pytest", "install other"))),
         )
         for path, before, after, unsafe in cases:
             with self.subTest(path=path):
@@ -247,6 +193,10 @@ class DependencyDiffTests(unittest.TestCase):
                     self.assertFalse(dep.ldp_versions_only(path, before, changed))
         self.assertFalse(dep.ldp_versions_only("infra/opentofu/environments/production/main.tf", tofu,
                                               tofu.replace("2.106.0", "2.109.0")))
+        self.assertFalse(dep.ldp_versions_only("tools/m3-archive-qualification/Dockerfile.minio-tests", docker,
+                                              docker.replace("a"*64, "b"*64)))
+        self.assertFalse(dep.ldp_versions_only("tools/m3-qualification/pyproject.toml", manifest,
+                                              manifest.replace("<0.141", "<0.142")))
 
     def test_uv_lock_309_and_registry_policy(self):
         before = f'''version = 1
