@@ -41,6 +41,9 @@ jobs:
         run: |
           mkdir -p "$TEMPLATE/ci-tests"
           cp .github/terraform-tests/workspace.tftest.hcl "$TEMPLATE/ci-tests/"
+          if [[ "$TEMPLATE" == codex ]]; then
+            cat .github/terraform-tests/codex-events.hcl >> "$TEMPLATE/ci-tests/workspace.tftest.hcl"
+          fi
           terraform -chdir="$TEMPLATE" test -test-directory=ci-tests -no-color
 
   poller:
