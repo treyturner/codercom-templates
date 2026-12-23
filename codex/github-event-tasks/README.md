@@ -123,3 +123,35 @@ To release a post-merge batch after separate remediation, use the same subscript
 ```sh
 uv run --script codex/github-event-tasks/dependabot.py --acknowledge treyturner/beets-plugins BATCH_ID
 ```
+
+## ResolveDependabotAlerts
+
+Subscribe a repository to propose compatible lockfile repairs for open GitHub Dependabot security alerts. The handler groups fixes in one **human-reviewed PR** per repository. It runs at startup and every 15 minutes with the Dependabot worker and respects the CLI pause override.
+
+```text
+treyturner/nurevolution.net StackDependabotUpdates ResolveDependabotAlerts
+treyturner/supertest-examples ResolveDependabotAlerts
+```
+
+Add the event to existing subscription lines, keeping any other events. Remove just `ResolveDependabotAlerts` and update the workspace to stop it. Preserve the home volume and its `~/.local/state/github-event-tasks/OWNER/REPO/ResolveDependabotAlerts/alerts.sqlite3` ledger across updates.
+
+Use the same GitHub App ID and PEM as the stacker. The App needs repository **Dependabot alerts read**, **Contents and Pull requests read/write**, and **Actions and Checks read**. Discovery uses a repository-scoped read token. Publication uses a separate short-lived token scoped to Contents and Pull requests. The handler leaves alert dismissal, PR approval and merge to maintainers.
+
+### Preview before enrollment
+
+From the template repository root, run the following on the workspace. `--dry-run` reads current alerts, default-branch locks and competing PRs. Adding `--resolve` also contacts the package registry from a temporary directory and reports the candidate graph. Both modes leave GitHub, task state and checkouts untouched.
+
+```sh
+export GITHUB_EVENT_SUBSCRIPTIONS_B64="$(printf '%s\n' \
+  'treyturner/nurevolution.net ResolveDependabotAlerts' \
+  'treyturner/supertest-examples ResolveDependabotAlerts' | base64 -w0)"
+uv run --script codex/github-event-tasks/dependabot.py --dry-run --resolve
+```
+
+- The resolver supports root npm `package-lock.json` versions 1–3 and single-root pnpm v9 locks, including multi-document locks. It queries mise outside the checkout for an exact `engines.node` pin or the workspace's globally configured Node when the engine is missing or a range. It uses the Corepack-cached pnpm version pinned in `packageManager`. Check the preview before enabling a new toolchain. Custom registries, workspaces, unsupported ranges and other ecosystems require manual review.
+- An active dependency stack has priority. On dual subscriptions, open Dependabot PRs defer new alert work and an open security repair holds new stacks. On standalone subscriptions the handler compares same-repository Dependabot PRs based on the current tip against each vulnerable range. A newer fix can supersede a partial update. Review those overlaps together. Stale PRs require reconciliation.
+- The resolver targets packages with uncovered, patched advisories. It runs lock-only updates with lifecycle scripts disabled in a clean environment. The published diff is restricted to the existing lockfile. Every installed version is checked against the supported advisory ranges. A candidate must clear at least one uncovered alert without introducing another known affected range. Major or parent upgrades, missing fixes and residual alerts remain review decisions.
+- An offline Codex chat examines project checks and the proposed repair. The worker reports observed CI for the PR head and merged commit and sends failures to the same chat. Review the project's actual checks before merging. For NuRevolution check Verify and CodeQL. For supertest-examples inspect the Mocha tests and their external API requirements, since the repository has no Actions CI.
+- The worker rechecks the merged graph and GitHub's individual alert states independently. Only `fixed` confirms closure. Missing, open or dismissed alerts remain unconfirmed. Automated cleanup also requires a known trunk CI policy and its deployment evidence, including NuRevolution's downstream deploy. Repositories without that evidence retain the checkout and chat for review.
+
+Inspect `alert_discovery`, `alert_preview`, `alert_repair_published`, `alert_ci_observed` and `alert_merge_verification` in the script log. If `alert_repair_blocked` reports an ambiguous write, inspect the recorded `deps/security-<batch>` branch and all PR states. The poller reconciles existing PRs on later passes and refuses to repeat an unconfirmed creation. A closed repair stays suppressed for the same dependency and advisory snapshot.

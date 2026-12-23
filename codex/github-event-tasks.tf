@@ -77,7 +77,7 @@ resource "coder_script" "keep_workflows_alive" {
 }
 
 resource "coder_script" "dependabot_batches" {
-  count = data.coder_workspace.me.start_count > 0 && data.coder_parameter.github_event_tasks.value == "true" && length(regexall("(?m)^[^#\n]*[ \t]StackDependabotUpdates([ \t#]|$)", data.coder_parameter.github_event_subscriptions.value)) > 0 ? 1 : 0
+  count = data.coder_workspace.me.start_count > 0 && data.coder_parameter.github_event_tasks.value == "true" && length(regexall("(?m)^[^#\n]*[ \t](StackDependabotUpdates|ResolveDependabotAlerts)([ \t#]|$)", data.coder_parameter.github_event_subscriptions.value)) > 0 ? 1 : 0
 
   agent_id           = coder_agent.main.id
   display_name       = "Track Dependabot batches"
@@ -91,7 +91,7 @@ resource "coder_script" "dependabot_batches" {
     set -eu
     umask 077
     scripts=$(mktemp -d)
-    trap 'rm -f "$scripts/poll.py" "$scripts/dependabot.py"; rmdir "$scripts"' EXIT
+    trap 'rm -f "$scripts"/*.py; rmdir "$scripts"' EXIT
     cat > "$scripts/poll.py" <<'GITHUB_EVENT_POLLER'
     ${file("${path.module}/github-event-tasks/poll.py")}
     GITHUB_EVENT_POLLER
@@ -99,6 +99,15 @@ resource "coder_script" "dependabot_batches" {
     ${file("${path.module}/github-event-tasks/dependabot.py")}
     DEPENDABOT_POLLER
     export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
+    cat > "$scripts/alerts.py" <<'ALERT_MODULE'
+    ${file("${path.module}/github-event-tasks/alerts.py")}
+    ALERT_MODULE
+    cat > "$scripts/alert_graph.py" <<'ALERT_MODULE'
+    ${file("${path.module}/github-event-tasks/alert_graph.py")}
+    ALERT_MODULE
+    cat > "$scripts/alert_repair.py" <<'ALERT_MODULE'
+    ${file("${path.module}/github-event-tasks/alert_repair.py")}
+    ALERT_MODULE
     export PYTHONDONTWRITEBYTECODE=1
     /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script "$scripts/dependabot.py"
   BASH
