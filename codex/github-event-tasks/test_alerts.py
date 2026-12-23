@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -96,6 +97,46 @@ snapshots:
             alert_repair.validate_manifest({"dependencies": {"qs": "file:../outside"}})
         with self.assertRaises(InvalidRequest), patch.object(alert_repair, "resolve", return_value=lock("6.11.0")):
             alert_repair.candidate(plan())
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_resolver_uses_configured_mise_node_without_global_alias(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        install = home / ".local/share/mise/installs/node"
+        run = subprocess.run
+
+        def lookup(command, **kwargs):
+            if command[0] != "/usr/bin/mise":
+                return run(command, **kwargs)
+            self.assertEqual(command, expected)
+            self.assertEqual(kwargs["cwd"], "/")
+            self.assertEqual(kwargs["env"], {"HOME": str(home), "PATH": os.defpath, "MISE_OFFLINE": "1"})
+            return subprocess.CompletedProcess(command, 0, stdout=f"{binaries}/node\n")
+
+        for engine, version in ((None, "26.13.1"), (">=22", "26.13.1"), ("24.21.0", "24.21.0")):
+            with self.subTest(engine=engine), patch.object(alert_repair, "HOME", home):
+                expected = ["/usr/bin/mise", "which", "node"]
+                if engine == "24.21.0":
+                    expected.extend(["--tool", "node@24.21.0"])
+                binaries = install / version / "bin"
+                binaries.mkdir(parents=True, exist_ok=True)
+                for tool in ("node", "npm"):
+                    executable = binaries / tool
+                    executable.write_text("#!/bin/sh\nexit 0\n")
+                    executable.chmod(0o700)
+                manifest = {"engines": {"node": engine}} if engine else {}
+                with patch.object(subprocess, "run", side_effect=lookup) as calls:
+                    alert_repair.resolve(graph.NPM, json.dumps(manifest), lock("6.7.0"), None, ["qs"])
+                self.assertEqual(calls.call_args_list[0].args[0], expected)
+                self.assertEqual(calls.call_args_list[1].args[0][0], str(binaries / "npm"))
+                self.assertFalse((install / "global").exists())
+
+    def test_unavailable_exact_pin_does_not_fall_back(self):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="")) as run:
+            with self.assertRaises(alert_repair.ResolverUnavailable):
+                alert_repair.node_binaries({"engines": {"node": "24.20.99"}})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][-2:], ["--tool", "node@24.20.99"])
 
 
 class HandlerTests(unittest.TestCase):

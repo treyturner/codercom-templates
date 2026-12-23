@@ -26,19 +26,32 @@ def validate_manifest(manifest):
                 raise InvalidRequest("unsupported root package specifier")
 
 
+def node_binaries(manifest):
+    # The worker may run inside an unrelated checkout. Consult only workspace
+    # configuration, without inheriting project files, PATH or mise overrides.
+    command = ["/usr/bin/mise", "which", "node"]
+    engine = (manifest.get("engines") or {}).get("node", "")
+    if isinstance(engine, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", engine):
+        command.extend(["--tool", f"node@{engine}"])
+    try:
+        result = subprocess.run(command, cwd="/", env={"HOME": str(HOME), "PATH": os.defpath, "MISE_OFFLINE": "1"},
+                                capture_output=True, text=True)
+    except OSError as exc:
+        raise ResolverUnavailable("check the workspace mise installation") from exc
+    node = Path(result.stdout.strip())
+    if (result.returncode or not node.is_absolute() or node.name != "node"
+            or not node.is_file() or not os.access(node, os.X_OK)):
+        raise ResolverUnavailable("install the declared or globally configured Node runtime in mise")
+    return node.parent
+
+
 def resolve(path, manifest_text, original, workspace, names):
     manifest = json.loads(manifest_text, object_pairs_hook=unique)
     validate_manifest(manifest)
     before = graph(path, original)
     if not names or not all(NAME.fullmatch(name) and name in before for name in names):
         raise InvalidRequest("invalid update targets")
-    node = HOME / ".local/share/mise/installs/node"
-    runtime = (manifest.get("engines") or {}).get("node", "global")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", runtime):
-        runtime = "global"
-    binaries = node / runtime / "bin"
-    if not (binaries / "node").is_file():
-        raise ResolverUnavailable("install the declared Node runtime in mise")
+    binaries = node_binaries(manifest)
     with tempfile.TemporaryDirectory(prefix="alert-resolve-") as scratch:
         root = Path(scratch)
         env = {"HOME": scratch, "CI": "1", "PATH": f"{binaries}:{os.defpath}",
@@ -48,6 +61,8 @@ def resolve(path, manifest_text, original, workspace, names):
         if path == NPM:
             if not re.fullmatch(r"npm(@[0-9]+\.[0-9]+\.[0-9]+)?", manifest.get("packageManager", "npm")):
                 raise InvalidRequest("package manager does not match npm lock")
+            if not os.access(binaries / "npm", os.X_OK):
+                raise ResolverUnavailable("install npm alongside the selected Node runtime")
             version = json.loads(original)["lockfileVersion"]
             command = [str(binaries / "npm"), "update", "--ignore-scripts", "--no-audit", "--no-fund",
                        "--package-lock-only", f"--lockfile-version={version}"]
