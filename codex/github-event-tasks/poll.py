@@ -35,6 +35,7 @@ from websockets.sync.client import unix_connect
 PHAZERVILLE = "treyturner/O_C-Phazerville"
 MERGE_EVENT = "ResolveUpstreamMergeConflict"
 DEPENDABOT_EVENT = "StackDependabotUpdates"
+ALERT_EVENT = "ResolveDependabotAlerts"
 KEEP_WORKFLOWS_EVENT = "KeepWorkflowsAlive"
 OWNER_SUBSCRIPTION = "@me"
 INACTIVE_WORKFLOW = "disabled_inactivity"
@@ -927,7 +928,7 @@ def keep_workflows_alive(subscriptions, dry_run):
 def poll_subscriptions(subscriptions, socket, token):
     for repo, events in subscriptions.items():
         for event in sorted(events):
-            if event in {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT}:
+            if event in {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT}:
                 continue
             handler = HANDLERS.get(event)
             if handler is None:
