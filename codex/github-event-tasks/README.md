@@ -1,6 +1,6 @@
 # GitHub event tasks
 
-The [template](../github-event-tasks.tf) runs GitHub subscriptions through the workspace agent. Merge conflict polling runs at startup and every 15 minutes using the App Server and Codex identity set up by the [Codex module](../modules.tf). Workflow maintenance runs at startup and daily at 03:17 UTC.
+The [template](../github-event-tasks.tf) runs GitHub subscriptions through the workspace agent. Merge conflict and container build polling run at startup and every 15 minutes using the App Server and Codex identity set up by the [Codex module](../modules.tf). Workflow maintenance runs at startup and daily at 03:17 UTC.
 
 ## Configure a workspace
 
@@ -9,6 +9,7 @@ The [template](../github-event-tasks.tf) runs GitHub subscriptions through the w
 
    ```text
    treyturner/O_C-Phazerville ResolveUpstreamMergeConflict KeepWorkflowsAlive
+   treyturner/docker-xeRAbora RepairUpstreamContainerBuild
    @me KeepWorkflowsAlive
    ```
 
@@ -33,6 +34,41 @@ github-event-tasks --resume
 ```
 
 The pause override persists on the workspace home volume across restarts. Each scheduled handler logs `github_event_poll_disabled_override` with its name when it wakes up and skips a pass. A pass already underway can finish. After resuming, handlers run on their next scheduled wake or at workspace startup.
+
+## RepairUpstreamContainerBuild
+
+For repositories that package upstream releases in Docker, add this line to **GitHub event subscriptions** and enable **GitHub event tasks**.
+
+```text
+treyturner/docker-xeRAbora RepairUpstreamContainerBuild
+```
+
+The existing `~/.config/github-event-tasks/github-token` needs read access to Actions, Pull requests and Contents. Preview with the installed CLI after updating the template, or run `uv run --script codex/github-event-tasks/poll.py` with the same arguments from a checkout. A preview reads GitHub without creating a ledger, worktree or chat.
+
+```sh
+github-event-tasks --preview-container-builds --repo treyturner/docker-xeRAbora
+```
+
+The poller checks open, non-draft PRs from a branch in the subscribed repository targeting its default branch. The default convention is `automation/<project>-vX.Y.Z` or `automation/vX.Y.Z`. The only PR change must advance the root Dockerfile's `ARG UPSTREAM_REF` to that stable tag. It checks the latest `pull_request` run of `pull-request.yml` for that PR and commit. The run, **Build and test** job and **Run ./.github/actions/build-test** step must all have failed on the current attempt. GitHub reports the composite action as one step, so this also covers failures inside its setup. A separate checkout failure, canceled run, unrelated job or successful rerun does not qualify. The scheduled updater may exit successfully after leaving the PR open.
+
+The handler starts one full-access Codex chat per repository, PR number and failed head. It checks out the exact commit under `~/dev`, links the failed job, and asks for a minimal local repair and validation on every configured platform. Review the diff in that chat before pushing it to the existing PR. A green push can let the repository's updater merge the release automatically. The poller persists request and chat IDs under `~/.local/state/github-event-tasks/OWNER/REPO/RepairUpstreamContainerBuild/`. It reconciles uncertain starts across restarts and uses the existing cleanup checks after a verified merge and green trunk CI.
+
+### Other container repositories
+
+Repositories following the same conventions need only a subscription. For different conventions, optionally override these defaults per lowercase repository in `~/.config/github-event-tasks/container-builds.json`. Use the exact job and step names from the Actions jobs API. `workflow` identifies the trunk workflow required for cleanup. Keep only the fields that differ.
+
+```json
+{
+  "example/docker-widget": {
+    "branch_prefix": "releases/widget-",
+    "version_arg": "WIDGET_VERSION",
+    "pr_workflow": "ci.yml",
+    "job": "Container CI",
+    "step": "Build and smoke test",
+    "workflow": ".github/workflows/publish.yml"
+  }
+}
+```
 
 ## ResolveUpstreamMergeConflict
 
