@@ -1,7 +1,7 @@
 data "coder_parameter" "github_event_tasks" {
   name         = "github_event_tasks"
   display_name = "GitHub event tasks"
-  description  = "Run subscribed GitHub event handlers. Conflict resolution uses full-access Codex chats."
+  description  = "Run subscribed GitHub event handlers. Merge conflict and container build repairs use full-access Codex chats."
   type         = "bool"
   form_type    = "switch"
   mutable      = true
