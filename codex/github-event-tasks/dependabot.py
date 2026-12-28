@@ -20,10 +20,11 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from poll import (
-    AppServer, DEPENDABOT_EVENT, GitHub, GitHubError, HOME, InvalidRequest, MODEL, POLL_ERRORS,
-    RpcError, SHA, THREAD_ID, app_server_socket, cleanup_task, github_token, log, merged_pr_identity,
-    operation_timeout, parse_subscriptions, polling_paused, positive_id, register_credential,
-    repository_budget, rotated_repositories, scheduled_pass, unix_connect,
+    APP_OVERLOADED, DEPENDABOT_EVENT, AppTransportError, GitHub, GitHubError, HOME, InvalidRequest,
+    MODEL, POLL_ERRORS, RpcError, SHA, THREAD_ID, app_server, app_server_socket, cleanup_task,
+    error_reason, github_token, live_turn, log, merged_pr_identity, operation_timeout, overload_backoff,
+    parse_subscriptions, polling_paused, positive_id, register_credential, repository_budget,
+    rotated_repositories, scheduled_pass, thread_history, turn_matching_prompt,
 )
 
 BOT = "dependabot[bot]"
@@ -1098,18 +1099,30 @@ def batch_prompt(api, batch, key, message):
             f"Source PRs: {sources}\n{target}: {pr}\n\n{message}")
 
 
-def live_turn(turns):
-    return any(turn.get("status") == "inProgress" for turn in turns)
-
-
-def thread_turns(app, thread_id):
-    return app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
-
-
-def started_turns(app, batch):
+def started_turns(db, app, batch):
     if batch.get("thread") and any(entry["state"] != "pending" for entry in batch["notices"].values()):
-        return thread_turns(app, batch["thread"])
+        try:
+            return thread_history(app, batch["thread"])["turns"]
+        except AppTransportError as exc:
+            batch["blocked"] = str(exc)
+            save(db, batch)
+            raise
     return []
+
+
+def notice_start(app, method, params, record, api, batch):
+    try:
+        result = app.call(method, params)
+    except RpcError as exc:
+        if exc.code != APP_OVERLOADED:
+            raise
+        rejections, retry_at = overload_backoff(record.get("start_rejections", 0))
+        record.update(start_rejections=rejections, retry_at=retry_at)
+        log("app_server_overloaded", repo=api.repo, batch=batch["id"], method=method, retry_at=retry_at)
+        return False, None
+    record.pop("retry_at", None)
+    record.pop("start_rejections", None)
+    return True, result
 
 
 def deliver_notice(db, app, api, batch, worktree):
@@ -1117,6 +1130,8 @@ def deliver_notice(db, app, api, batch, worktree):
     if pending is None or not (worktree / ".git").is_dir():
         return
     key, entry = pending
+    if max(batch.get("retry_at", 0), entry.get("retry_at", 0)) > time.time():
+        return
     config = {
         "cwd": str(worktree), "model": MODEL, "sandbox": "workspace-write", "approvalPolicy": "never",
         "config": {"web_search": "disabled", "sandbox_workspace_write": {
@@ -1145,21 +1160,23 @@ def deliver_notice(db, app, api, batch, worktree):
             operation_timeout(20)
             batch["creating_thread"] = True
             save(db, batch)
-            thread_id = app.call("thread/start", {**config, "ephemeral": False})["thread"]["id"]
+            accepted, reply = notice_start(app, "thread/start", {**config, "ephemeral": False}, batch, api, batch)
+            if not accepted:
+                batch.pop("creating_thread")
+                save(db, batch)
+                return
+            thread_id = reply["thread"]["id"]
         if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
             raise RpcError("invalid native batch thread ID")
         batch["thread"] = thread_id
         save(db, batch)
         log("dependabot_task", repo=api.repo, batch=batch["id"], task=f"codex://threads/{thread_id}")
-    turns = started_turns(app, batch)
+    turns = started_turns(db, app, batch)
     if entry["state"] == "sending":
-        for turn in turns:
-            for item in turn.get("items", []):
-                if item.get("type") == "userMessage" and len(item.get("content", [])) == 1:
-                    if item["content"][0].get("text") == entry["prompt"]:
-                        entry["state"] = "sent"
-                        save(db, batch)
-                        return
+        if turn_matching_prompt(turns, entry["prompt"]) is not None:
+            entry["state"] = "sent"
+            save(db, batch)
+            return
         log("dependabot_turn_unconfirmed", repo=api.repo, batch=batch["id"], notice=key)
         return
     if live_turn(turns):
@@ -1169,14 +1186,14 @@ def deliver_notice(db, app, api, batch, worktree):
     operation_timeout(20)
     entry.update(state="sending", prompt=batch_prompt(api, batch, key, entry["message"]))
     save(db, batch)
-    app.call("turn/start", {
+    accepted, _ = notice_start(app, "turn/start", {
         "threadId": thread_id, "model": MODEL, "approvalPolicy": "never",
         "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": False, "writableRoots": [str(worktree / ".git")]},
         "input": [{"type": "text", "text": entry["prompt"]}],
-    })
-    entry["state"] = "sent"
+    }, entry, api, batch)
+    entry["state"] = "sent" if accepted else "pending"
     save(db, batch)
-    if first_turn:
+    if accepted and first_turn:
         app.call("thread/name/set", {"threadId": thread_id, "name": f"Dependabot batch for {api.repo}"})
 
 
@@ -1260,15 +1277,15 @@ def service_repo(api, socket, state, now, *, coordinate_alerts=False):
                        and batch.get("thread") and not batch.get("cleanup_done")]
             if active is None and not backlog and not cleanup:
                 return
-            with unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1) as ws:
-                app = AppServer(ws)
+            with app_server(socket) as app:
                 if active is not None:
                     worktree = batch_checkout(api.repo, active)
                     for key, entry in active["notices"].items():
                         if (entry["state"] == "pending" and key.startswith(
                                 ("missing-pull_request-", "missing-push-", "missing-deploy-", "missing-publish-"))):
                             entry.update(state="sent", delivery="superseded_ci_availability")
-                    busy = (active.get("creating_thread") and not active.get("thread")) or live_turn(started_turns(app, active))
+                    busy = (active.get("creating_thread") and not active.get("thread")) or live_turn(
+                        started_turns(db, app, active))
                     api_failed = False
                     try:
                         advance(db, api, active, worktree, now, task_busy=bool(busy))
@@ -1293,7 +1310,7 @@ def service_repo(api, socket, state, now, *, coordinate_alerts=False):
                     try:
                         cleanup_batch(db, api, app, batch, batch_checkout(api.repo, batch), state, now)
                     except (*POLL_ERRORS, subprocess.SubprocessError) as exc:
-                        reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest, RpcError)) else type(exc).__name__
+                        reason = error_reason(exc)
                         log("event_cleanup_pending", repo=api.repo, batch=batch["id"], reason=reason)
 
 
@@ -1377,7 +1394,7 @@ def main():
                         service_alerts(repo, socket, state, stacked)
                 except (*POLL_ERRORS, subprocess.SubprocessError, sqlite3.Error, KeyError, ValueError,
                         TypeError, AttributeError) as exc:
-                    reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest, RpcError)) else type(exc).__name__
+                    reason = error_reason(exc)
                     log("dependabot_poll_failed", repo=repo, reason=reason)
 
 

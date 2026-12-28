@@ -59,6 +59,8 @@ The handler starts one full-access Codex chat per repository, PR number and fail
 
 If the App Server explicitly rejects a thread or turn start as overloaded (`-32001`), the poller logs `app_server_overloaded` and saves a retry deadline. The delay varies randomly between half and all of a 15-minute window. Consecutive rejections double the window up to one hour. On the first eligible poll after the deadline, the handler rechecks the PR and failed job and reuses any confirmed thread. A timeout or disconnect still requires confirmation of what the server accepted before the poller can proceed.
 
+All chat handlers cap each App Server WebSocket message at 4 MiB and each RPC reply wait at 20 seconds, within the pass budget. The limit accommodates ordinary full thread reads on workspace versions that lack paginated history. A reply above the cap records the method and limit in the pending diagnostic and leaves the ledger in its current phase. Inspect the native task and its recent turns before taking manual action.
+
 ### Other container repositories
 
 Repositories following the same conventions need only a subscription. For different conventions, optionally override these defaults per lowercase repository in `~/.config/github-event-tasks/container-builds.json`. Use the exact job and step names from the Actions jobs API. `workflow` identifies the trunk workflow required for cleanup. Keep only the fields that differ.

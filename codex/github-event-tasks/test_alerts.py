@@ -327,7 +327,7 @@ class HandlerTests(unittest.TestCase):
         changed["head"]["sha"] = MERGE
         closed = dict(changed, state="closed", merged=False)
         with (patch.object(alerts, "client", return_value=self.api),
-              patch.object(alerts, "unix_connect") as connect,
+              patch.object(alerts, "app_server") as connect,
               patch.object(alerts, "observe_ci") as ci,
               patch.object(dep, "fetch_sources", return_value=(7, BASE)) as fetch,
               patch.object(dep, "verified_sources", return_value=[])):
@@ -370,8 +370,8 @@ class HandlerTests(unittest.TestCase):
               patch.object(dep, "polling_paused", return_value=False),
               patch.object(alerts, "client", side_effect=scoped), patch.object(alerts, "discover", return_value=plan()),
               patch.object(alerts, "prepare", side_effect=prepared), patch.object(alerts, "default_head", return_value=BASE),
-              patch.object(dep, "git", return_value=Mock(stdout="")), patch.object(alerts, "unix_connect"),
-              patch.object(alerts, "AppServer", return_value=app)):
+              patch.object(dep, "git", return_value=Mock(stdout="")), patch.object(poll, "unix_connect"),
+              patch.object(poll, "AppServer", return_value=app)):
             dep.main()
             dep.main()
         self.assertEqual(writer.write.call_count, 1)

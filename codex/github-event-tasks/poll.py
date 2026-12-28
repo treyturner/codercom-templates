@@ -32,7 +32,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.sync.client import unix_connect
 
 PHAZERVILLE = "treyturner/O_C-Phazerville"
@@ -58,6 +58,8 @@ MERGE_RESOLUTION = """Resolve the upstream merge conflicts in this worktree. Ins
 LOCAL_ONLY = """Leave a reviewable diff in this worktree and report the checks and their results, including any blockers. Keep the changes local and uncommitted. Do not finish or commit the merge, push, open a pull request, or publish a release."""
 PASS_SECONDS = 240
 REPO_SECONDS = 80
+APP_RESPONSE_LIMIT = 4 * 1024 * 1024
+APP_OVERLOADED = -32001
 _deadline = ContextVar("poll_deadline", default=math.inf)
 _schedule = ContextVar("poll_schedule", default=None)
 
@@ -92,6 +94,10 @@ class RpcError(Exception):
     def __init__(self, message, *, code=None):
         super().__init__(message)
         self.code = code
+
+
+class AppTransportError(WebSocketException):
+    pass
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -551,10 +557,10 @@ def merged_pr_identity(api, pr, base):
 
 
 def idle_thread(app, thread_id, worktree):
-    thread = app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+    thread = thread_history(app, thread_id)
     if thread["id"] != thread_id or thread["cwd"] != str(worktree):
         raise InvalidRequest("unexpected task identity for cleanup")
-    return not any(turn.get("status") == "inProgress" for turn in thread["turns"])
+    return not live_turn(thread["turns"])
 
 
 def archive_thread(app, thread_id, worktree):
@@ -702,6 +708,17 @@ def prepare_worktree(source, state, worktree, request):
     return merging == upstream and bool(git(worktree, "ls-files", "-u").stdout)
 
 
+@contextmanager
+def app_server(socket):
+    try:
+        connection = unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1,
+                                  max_size=APP_RESPONSE_LIMIT, max_queue=4)
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise AppTransportError("App Server socket unavailable") from exc
+    with connection as ws:
+        yield AppServer(ws)
+
+
 class AppServer:
     def __init__(self, ws):
         self.ws = ws
@@ -712,17 +729,34 @@ class AppServer:
 
     def call(self, method, params):
         self.message_id += 1
-        self.ws.send(json.dumps({"id": self.message_id, "method": method, "params": params}))
         deadline = min(time.monotonic() + 20, _deadline.get())
-        while True:
-            response = json.loads(self.ws.recv(timeout=max(0, deadline - time.monotonic())))
-            if response.get("id") == self.message_id and "method" not in response:
-                if "error" in response:
+        try:
+            self.ws.send(json.dumps({"id": self.message_id, "method": method, "params": params}))
+            while (remaining := deadline - time.monotonic()) > 0:
+                response = json.loads(self.ws.recv(timeout=remaining))
+                if not isinstance(response, dict):
+                    raise AppTransportError(f"{method} returned an invalid RPC envelope")
+                if type(response.get("id")) is not int or response["id"] != self.message_id or "method" in response:
+                    continue
+                if "error" in response and "result" not in response:
                     error = response["error"]
                     code = error.get("code") if isinstance(error, dict) else None
                     code = code if type(code) is int else None
                     raise RpcError(f"{method} returned RPC error {code}", code=code)
-                return response["result"]
+                if "result" in response and "error" not in response:
+                    return response["result"]
+                raise AppTransportError(f"{method} returned an invalid RPC envelope")
+            raise TimeoutError()
+        except ConnectionClosed as exc:
+            if any(close and close.code == 1009 for close in (exc.sent, exc.rcvd)):
+                raise AppTransportError(
+                    f"{method} exceeded the {APP_RESPONSE_LIMIT // (1024 * 1024)} MiB App Server message limit"
+                ) from exc
+            raise AppTransportError(f"{method} disconnected before its reply was confirmed") from exc
+        except TimeoutError as exc:
+            raise AppTransportError(f"{method} timed out before its reply was confirmed") from exc
+        except (ValueError, RecursionError) as exc:
+            raise AppTransportError(f"{method} returned invalid RPC JSON") from exc
 
     def find_thread(self, worktree):
         matches = set()
@@ -741,6 +775,28 @@ class AppServer:
         if len(matches) > 1:
             raise RpcError("multiple native threads found for worktree")
         return next(iter(matches), None)
+
+
+def thread_history(app, thread_id):
+    # This socket can be backed by a legacy thread store without pagination.
+    # Full history is required to match a lost turn/start by its exact prompt.
+    return app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+
+
+def live_turn(turns):
+    return any(turn.get("status") == "inProgress" for turn in turns)
+
+
+def turn_matching_prompt(turns, *prompts):
+    return next((turn for turn in turns for item in turn.get("items", [])
+                 if item.get("type") == "userMessage" and len(item.get("content", [])) == 1
+                 and item["content"][0].get("text") in prompts), None)
+
+
+def overload_backoff(previous):
+    rejections = previous + 1
+    window = 900 * 2 ** min(rejections - 1, 2)
+    return rejections, time.time() + random.uniform(window / 2, window)
 
 
 def merge_prompt(resolution, source, request, suffix):
@@ -814,12 +870,9 @@ def start_rpc(db, request, app, method, params):
         return app.call(method, params)
     except RpcError as exc:
         # Only a confirmed ingress rejection proves the start never ran.
-        if exc.code != -32001:
+        if exc.code != APP_OVERLOADED:
             raise
-        rejections = previous[0] + 1 if previous else 1
-        # One poll interval initially, doubling to an hour with equal jitter.
-        window = 900 * 2 ** min(rejections - 1, 2)
-        retry_at = time.time() + random.uniform(window / 2, window)
+        rejections, retry_at = overload_backoff(previous[0] if previous else 0)
         db.execute("INSERT INTO start_retries (key, rejections, retry_at) VALUES (?, ?, ?)",
                    (key, rejections, retry_at))
         transition(db, request, ready, thread_id)
@@ -862,12 +915,10 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
 
 def reconcile_turn(db, request, app, prompt, previous_prompt=None):
     phase, thread_id = request["phase"], request["thread_id"]
-    turns = app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
+    turns = thread_history(app, thread_id)["turns"]
     if phase == "starting_turn":
         expected = (prompt, previous_prompt) if previous_prompt else (prompt,)
-        turn = next((turn for turn in turns for item in turn["items"]
-                     if item["type"] == "userMessage" and len(item["content"]) == 1
-                     and item["content"][0].get("text") in expected), None)
+        turn = turn_matching_prompt(turns, *expected)
         if turn is None:
             log("awaiting_turn_reconciliation", request=request["key"], task=f"codex://threads/{thread_id}")
             return
@@ -940,8 +991,7 @@ def poll(db, source, state, socket, replay):
                                              "AND phase IN ('completed', 'interrupted', 'failed')").fetchall()
     if not requests and not finished:
         return
-    with unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1) as ws:
-        app = AppServer(ws)
+    with app_server(socket) as app:
         for request in requests:
             try:
                 process(db, source, state, request, app, replay)
@@ -952,6 +1002,9 @@ def poll(db, source, state, socket, replay):
                 reason = str(exc) if isinstance(exc, RpcError) else "Git command failed or timed out"
                 pending_reason(db, request, reason)
                 log("retry_request", request=request["key"], reason=reason)
+            except AppTransportError as exc:
+                pending_reason(db, request, str(exc))
+                raise
         for request in finished:
             try:
                 cleanup_merge_request(db, source, state, request, app)
@@ -1136,8 +1189,7 @@ def reconcile_containers(db, repo, socket):
         WHERE phase IN ('creating_thread','starting_turn','running')""").fetchall()
     for request in requests:
         try:
-            with unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1) as ws:
-                app = AppServer(ws)
+            with app_server(socket) as app:
                 if request["phase"] == "creating_thread":
                     recover_thread(db, request, app, container_worktree(repo, request))
                 else:
@@ -1158,8 +1210,8 @@ def process_container(db, api, source, state, request, socket):
             transition(db, request, "closed")
             return
         if trunk_ci_green(api, source, pr["merge_commit_sha"]):
-            with unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1) as ws:
-                if cleanup_task(workspace_github(api.repo), AppServer(ws), request["thread_id"], worktree,
+            with app_server(socket) as app:
+                if cleanup_task(workspace_github(api.repo), app, request["thread_id"], worktree,
                                 source.branch, [pr], bare=state / "commits.git"):
                     transition(db, request, "cleaned")
         return
@@ -1174,9 +1226,9 @@ def process_container(db, api, source, state, request, socket):
         return
     # Initialize a fresh connection after network and Git work, before recording
     # any ambiguous start. A broken connection cannot poison the next request.
-    with unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1) as ws:
+    with app_server(socket) as app:
         title = f"Repair {api.repo.split('/')[1]} {request['tag']} container build"
-        drive_task(db, request, AppServer(ws), worktree, title, container_prompt(api.repo, request))
+        drive_task(db, request, app, worktree, title, container_prompt(api.repo, request))
 
 
 def discover_containers(api):
@@ -1240,7 +1292,7 @@ POLL_ERRORS = (WebSocketException, RpcError, OSError, GitHubError, InvalidReques
 def error_reason(exc):
     if isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
         return "required socket or local resource unavailable"
-    return str(exc) if isinstance(exc, (RpcError, GitHubError, InvalidRequest)) else type(exc).__name__
+    return str(exc) if isinstance(exc, (RpcError, AppTransportError, GitHubError, InvalidRequest)) else type(exc).__name__
 
 
 def maintenance_failure(exc, operation, **context):

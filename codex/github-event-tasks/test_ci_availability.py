@@ -138,7 +138,7 @@ class AvailabilityTests(unittest.TestCase):
             dep.check_runs(api, batch, worktree, ("ci.yml", "codeql.yml"), event="pull_request",
                            branch=batch["branch"], sha=batch["head"], now=now)
 
-        with (patch.object(dep, "unix_connect"), patch.object(dep, "AppServer", return_value=app),
+        with (patch("poll.unix_connect"), patch("poll.AppServer", return_value=app),
               patch.object(dep, "advance", side_effect=advance),
               patch.object(dep, "deliver_notice") as deliver):
             dep.service_repo(self.api, None, state, 101)

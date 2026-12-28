@@ -11,7 +11,7 @@ import dependabot as dep
 from alert_graph import PNPM, advisory, affected, alerts, content, graph, improvements
 from alert_repair import ResolverUnavailable, candidate
 from poll import ALERT_EVENT as EVENT
-from poll import AppServer, GitHub, GitHubError, InvalidRequest, log, positive_id, unix_connect
+from poll import AppTransportError, GitHub, GitHubError, InvalidRequest, app_server, log, positive_id
 
 READ = {"metadata": "read", "contents": "read", "pull_requests": "read", "vulnerability_alerts": "read"}
 WRITE = {"metadata": "read", "contents": "write", "pull_requests": "write"}
@@ -330,8 +330,7 @@ def service(repo, socket, state, stacked, stack_active):
                 unsent = any(entry["state"] != "sent" for entry in batch["notices"].values())
                 if batch["phase"] == "closed" or (not unsent and batch["phase"] != "complete"):
                     continue
-                with unix_connect(str(socket), open_timeout=dep.operation_timeout(8), close_timeout=1) as ws:
-                    app = AppServer(ws)
+                with app_server(socket) as app:
                     if unsent:
                         dep.deliver_notice(db, app, api, batch, worktree)
                     elif batch.get("thread"):
@@ -347,7 +346,7 @@ def service(repo, socket, state, stacked, stack_active):
                         batch["cleanup_done"] = dep.cleanup_task(
                             writer, app, batch["thread"], worktree, batch["target"], [pr],
                             staging=state / f"cleanup-{batch['id']}")
-            except (GitHubError, InvalidRequest) as exc:
+            except (GitHubError, InvalidRequest, AppTransportError) as exc:
                 if batch.get("blocked") != str(exc):
                     batch["blocked"] = str(exc)
                     log("alert_repair_blocked", repo=repo, batch=batch["id"], reason=str(exc))
