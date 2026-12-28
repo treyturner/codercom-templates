@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -78,7 +79,9 @@ class GitHubError(Exception):
 
 
 class RpcError(Exception):
-    pass
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -309,9 +312,22 @@ def merge_source(github):
     return MergeSource(repo, upstream, MERGE_WORKFLOW, branch)
 
 
-def connect_store(path):
+def connect_task_db(path):
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS start_retries (
+        key TEXT PRIMARY KEY NOT NULL, rejections INTEGER NOT NULL, retry_at REAL NOT NULL)""")
+    return db
+
+
+def due_requests(db, *phases):
+    placeholders = ",".join("?" for _ in phases)
+    return db.execute(f"""SELECT * FROM requests WHERE phase IN ({placeholders})
+        AND key NOT IN (SELECT key FROM start_retries WHERE retry_at > ?)""", (*phases, time.time())).fetchall()
+
+
+def connect_store(path):
+    db = connect_task_db(path)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS requests (
             key TEXT PRIMARY KEY, fork_sha TEXT NOT NULL, upstream_sha TEXT NOT NULL,
@@ -577,7 +593,10 @@ class AppServer:
             response = json.loads(self.ws.recv(timeout=max(0, deadline - time.monotonic())))
             if response.get("id") == self.message_id and "method" not in response:
                 if "error" in response:
-                    raise RpcError(f"{method} returned RPC error {response['error'].get('code')}")
+                    error = response["error"]
+                    code = error.get("code") if isinstance(error, dict) else None
+                    code = code if type(code) is int else None
+                    raise RpcError(f"{method} returned RPC error {code}", code=code)
                 return response["result"]
 
     def find_thread(self, worktree):
@@ -656,6 +675,32 @@ def recover_thread(db, request, app, worktree):
     return thread_id
 
 
+def start_rpc(db, request, app, method, params):
+    sending, ready = {
+        "thread/start": ("creating_thread", "queued"),
+        "turn/start": ("starting_turn", "thread_ready"),
+    }[method]
+    key, thread_id = request["key"], params.get("threadId")
+    # Consume the previous delay in the same commit as the in-flight marker.
+    previous = db.execute("DELETE FROM start_retries WHERE key = ? RETURNING rejections", (key,)).fetchone()
+    transition(db, request, sending, thread_id)
+    try:
+        return app.call(method, params)
+    except RpcError as exc:
+        # Only a confirmed ingress rejection proves the start never ran.
+        if exc.code != -32001:
+            raise
+        rejections = previous[0] + 1 if previous else 1
+        # One poll interval initially, doubling to an hour with equal jitter.
+        window = 900 * 2 ** min(rejections - 1, 2)
+        retry_at = time.time() + random.uniform(window / 2, window)
+        db.execute("INSERT INTO start_retries (key, rejections, retry_at) VALUES (?, ?, ?)",
+                   (key, rejections, retry_at))
+        transition(db, request, ready, thread_id)
+        log("app_server_overloaded", request=key, method=method, retry_at=retry_at)
+        return None
+
+
 def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
     phase, thread_id = request["phase"], request["thread_id"]
     config = {
@@ -663,8 +708,10 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
         "config": {"web_search": "disabled"},
     }
     if phase == "queued":
-        transition(db, request, "creating_thread")
-        thread_id = app.call("thread/start", {**config, "ephemeral": False})["thread"]["id"]
+        result = start_rpc(db, request, app, "thread/start", {**config, "ephemeral": False})
+        if result is None:
+            return
+        thread_id = result["thread"]["id"]
         record_thread(db, request, thread_id)
     elif phase == "creating_thread":
         thread_id = recover_thread(db, request, app, worktree)
@@ -674,11 +721,14 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
         if thread_id not in app.call("thread/loaded/list", {})["data"]:
             app.call("thread/resume", {**config, "threadId": thread_id, "excludeTurns": True})
     if phase in {"queued", "creating_thread", "thread_ready"}:
-        transition(db, request, "starting_turn", thread_id)
-        turn = app.call("turn/start", {"threadId": thread_id, "model": MODEL, "approvalPolicy": "never",
-                                      "sandboxPolicy": {"type": "dangerFullAccess"},
-                                      "input": [{"type": "text", "text": prompt}]})["turn"]
-        transition(db, request, "running", thread_id, turn["id"])
+        result = start_rpc(db, request, app, "turn/start", {
+            "threadId": thread_id, "model": MODEL, "approvalPolicy": "never",
+            "sandboxPolicy": {"type": "dangerFullAccess"},
+            "input": [{"type": "text", "text": prompt}],
+        })
+        if result is None:
+            return
+        transition(db, request, "running", thread_id, result["turn"]["id"])
         app.call("thread/name/set", {"threadId": thread_id, "name": title})
         return
     reconcile_turn(db, request, app, prompt, previous_prompt)
@@ -759,8 +809,7 @@ def cleanup_merge_request(db, source, state, request, app):
 
 
 def poll(db, source, state, socket, replay):
-    requests = db.execute("SELECT * FROM requests WHERE phase IN "
-                          "('queued', 'creating_thread', 'thread_ready', 'starting_turn', 'running')").fetchall()
+    requests = due_requests(db, "queued", "creating_thread", "thread_ready", "starting_turn", "running")
     finished = [] if replay else db.execute("SELECT * FROM requests WHERE thread_id IS NOT NULL "
                                              "AND phase IN ('completed', 'interrupted', 'failed')").fetchall()
     if not requests and not finished:
@@ -1024,8 +1073,7 @@ def run_container_subscription(api, socket, *, dry_run=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        with closing(sqlite3.connect(state / "requests.sqlite3")) as db:
-            db.row_factory = sqlite3.Row
+        with closing(connect_task_db(state / "requests.sqlite3")) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
                 key TEXT PRIMARY KEY, number INTEGER, head TEXT, branch TEXT, tag TEXT,
                 run_id INTEGER, attempt INTEGER, job_id INTEGER, phase TEXT DEFAULT 'queued',
@@ -1045,8 +1093,7 @@ def run_container_subscription(api, socket, *, dry_run=False):
                     ON CONFLICT(key) DO UPDATE SET run_id=excluded.run_id, attempt=excluded.attempt,
                     job_id=excluded.job_id WHERE phase IN ('queued','creating_thread','thread_ready')""", candidate)
             db.commit()
-            requests = db.execute("""SELECT * FROM requests
-                WHERE phase IN ('queued','thread_ready','completed','failed','interrupted')""").fetchall()
+            requests = due_requests(db, "queued", "thread_ready", "completed", "failed", "interrupted")
             for request in requests:
                 if request["phase"] in {"queued", "thread_ready"} and request["key"] not in eligible:
                     continue

@@ -129,6 +129,32 @@ class DiscoveryTests(unittest.TestCase):
         app.call.assert_not_called()
         prepare.assert_not_called()
 
+    def test_merge_replay_retries_rejected_start_but_not_rejected_rename(self):
+        app = Mock()
+        app.call.side_effect = [
+            poll.RpcError("overload", code=-32001),
+            {"thread": {"id": "01a268b6-29c7-7ff0-8991-c20be7d87675"}},
+            {"turn": {"id": "turn-1"}},
+            poll.RpcError("overload", code=-32001),
+            {"thread": {"turns": [{"id": "turn-1", "status": "completed"}]}},
+        ]
+        with (patch.object(poll, "unix_connect"), patch.object(poll, "AppServer", return_value=app),
+              patch.object(poll, "prepare_worktree", return_value=True) as prepare,
+              patch.object(poll.time, "time", return_value=10000) as clock):
+            with closing(poll.connect_store(self.db_path)) as db:
+                poll.enqueue(db, self.source, self.data)
+                poll.poll(db, self.source, Path(self.store), None, replay=True)
+            with closing(poll.connect_store(self.db_path)) as db:
+                poll.poll(db, self.source, Path(self.store), None, replay=True)
+                self.assertEqual(prepare.call_count, 1)
+                clock.return_value += 900
+                poll.poll(db, self.source, Path(self.store), None, replay=True)
+                self.assertEqual(db.execute("SELECT phase FROM requests").fetchone()[0], "running")
+                poll.poll(db, self.source, Path(self.store), None, replay=True)
+                self.assertEqual(db.execute("SELECT phase FROM requests").fetchone()[0], "completed")
+        self.assertEqual([call.args[0] for call in app.call.call_args_list],
+                         ["thread/start", "thread/start", "turn/start", "thread/name/set", "thread/read"])
+
     def test_reconciles_only_the_expected_turn(self):
         app = Mock()
         thread_id = "01a268b6-29c7-7ff0-8991-c20be7d87675"

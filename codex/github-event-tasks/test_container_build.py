@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import poll
+from poll import AppServer as RealAppServer
 
 
 REPO = "treyturner/docker-xerabora"
@@ -169,6 +170,66 @@ class ContainerBuildTests(unittest.TestCase):
         starts = [call for call in self.app.call.call_args_list if call.args[0] == "thread/start"]
         self.assertEqual(len(starts), 2)
         self.assertNotEqual(starts[0].args[1]["cwd"], starts[1].args[1]["cwd"])
+
+    def rejected_start(self, *, turn=False, code=-32001):
+        ws = Mock()
+        replies = [{"id": 1, "result": {}}]
+        if turn:
+            replies.append({"id": 2, "result": {"thread": {"id": THREAD}}})
+        replies.append({"id": len(replies) + 1, "error": {"code": code, "message": "sensitive detail"}})
+        ws.recv.side_effect = map(json.dumps, replies)
+        self.server.return_value = RealAppServer(ws)
+        with patch.object(poll, "log") as log:
+            poll.run_container_subscription(self.api, None)
+        self.assertNotIn("sensitive detail", str(log.call_args_list))
+        self.server.return_value = self.app
+        return json.loads(ws.send.call_args.args[0])["method"]
+
+    def test_rejected_thread_backs_off_across_restarts_and_rechecks_failure(self):
+        with patch.object(poll.time, "time", return_value=10000) as clock:
+            self.assertEqual(self.rejected_start(), "thread/start")
+            self.assertEqual(self.phases(), {10: "queued"})
+            poll.run_container_subscription(self.api, None)
+            self.assertEqual(self.connect.call_count, 1)
+            clock.return_value += 900
+            self.assertEqual(self.rejected_start(), "thread/start")
+            clock.return_value += 899
+            poll.run_container_subscription(self.api, None)
+            self.assertEqual(self.connect.call_count, 2)
+            clock.return_value += 901
+            with patch.dict(self.run_info, conclusion="success"):
+                poll.run_container_subscription(self.api, None)
+            self.assertEqual(self.connect.call_count, 2)
+            self.run_info["run_attempt"] = self.job["run_attempt"] = 2
+            self.app.call.side_effect = [{"thread": {"id": THREAD}}, {"turn": {"id": "t"}}, {}]
+            poll.run_container_subscription(self.api, None)
+        self.assertEqual(self.phases(), {10: "running"})
+        self.assertIn("attempt 2", self.app.call.call_args_list[1].args[1]["input"][0]["text"])
+        self.app.find_thread.assert_not_called()
+
+    def test_rejected_turn_waits_for_ready_pr_and_reuses_confirmed_thread(self):
+        with patch.object(poll.time, "time", return_value=10000) as clock:
+            self.assertEqual(self.rejected_start(turn=True), "turn/start")
+            self.assertEqual(self.phases(), {10: "thread_ready"})
+            poll.run_container_subscription(self.api, None)
+            clock.return_value += 900
+            with patch.dict(self.pr, draft=True):
+                poll.run_container_subscription(self.api, None)
+            self.assertEqual(self.connect.call_count, 1)
+            self.app.call.side_effect = [{"data": []}, {}, {"turn": {"id": "t"}}, {}]
+            poll.run_container_subscription(self.api, None)
+        self.assertEqual(self.phases(), {10: "running"})
+        self.assertEqual([call.args[0] for call in self.app.call.call_args_list],
+                         ["thread/loaded/list", "thread/resume", "turn/start", "thread/name/set"])
+        self.assertEqual(self.app.call.call_args_list[2].args[1]["threadId"], THREAD)
+
+    def test_unconfirmed_rpc_error_still_requires_reconciliation(self):
+        self.rejected_start(code=-32000)
+        self.app.find_thread.return_value = None
+        poll.run_container_subscription(self.api, None)
+        self.assertEqual(self.phases(), {10: "creating_thread"})
+        self.app.find_thread.assert_called_once()
+        self.app.call.assert_not_called()
 
     def test_partial_discovery_cannot_dispatch_a_queued_request(self):
         with patch.object(self.api, "get_object", side_effect=[self.repo, dict(self.pr, draft=True)]):
