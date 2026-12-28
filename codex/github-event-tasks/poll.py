@@ -533,7 +533,7 @@ def checkout_commit(state, worktree, repo_name, head, token=None):
         git(state, "init", "--bare", str(repo))
     if not worktree.exists():
         git(repo, "fetch", "--no-tags", f"https://github.com/{repo_name}.git", head, token=token)
-        if git(repo, "rev-parse", "FETCH_HEAD^{commit}").stdout.strip() != head:
+        if git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip() != head:
             raise InvalidRequest("Git fetch returned a different commit")
         git(repo, "worktree", "add", "--detach", str(worktree), head)
     common = git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
@@ -641,8 +641,22 @@ def process(db, source, state, request, app, replay):
     drive_task(db, request, app, worktree, f"Resolve {repo_name} upstream merge conflict", prompt, local_prompt)
 
 
+def record_thread(db, request, thread_id):
+    if not THREAD_ID.fullmatch(thread_id):
+        raise RpcError("invalid native thread ID")
+    transition(db, request, "thread_ready", thread_id)
+
+
+def recover_thread(db, request, app, worktree):
+    thread_id = app.find_thread(worktree)
+    if not thread_id:
+        log("awaiting_thread_reconciliation", request=request["key"])
+        return None
+    record_thread(db, request, thread_id)
+    return thread_id
+
+
 def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
-    key = request["key"]
     phase, thread_id = request["phase"], request["thread_id"]
     config = {
         "cwd": str(worktree), "model": MODEL, "sandbox": "danger-full-access", "approvalPolicy": "never",
@@ -651,15 +665,11 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
     if phase == "queued":
         transition(db, request, "creating_thread")
         thread_id = app.call("thread/start", {**config, "ephemeral": False})["thread"]["id"]
+        record_thread(db, request, thread_id)
     elif phase == "creating_thread":
-        thread_id = app.find_thread(worktree)
+        thread_id = recover_thread(db, request, app, worktree)
         if not thread_id:
-            log("awaiting_thread_reconciliation", request=key)
             return
-    if phase in {"queued", "creating_thread"}:
-        if not THREAD_ID.fullmatch(thread_id):
-            raise RpcError("invalid native thread ID")
-        transition(db, request, "thread_ready", thread_id)
     if phase in {"thread_ready", "creating_thread"}:
         if thread_id not in app.call("thread/loaded/list", {})["data"]:
             app.call("thread/resume", {**config, "threadId": thread_id, "excludeTurns": True})
@@ -671,6 +681,11 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
         transition(db, request, "running", thread_id, turn["id"])
         app.call("thread/name/set", {"threadId": thread_id, "name": title})
         return
+    reconcile_turn(db, request, app, prompt, previous_prompt)
+
+
+def reconcile_turn(db, request, app, prompt, previous_prompt=None):
+    phase, thread_id = request["phase"], request["thread_id"]
     turns = app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
     if phase == "starting_turn":
         expected = (prompt, previous_prompt) if previous_prompt else (prompt,)
@@ -678,7 +693,7 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
                      if item["type"] == "userMessage" and len(item["content"]) == 1
                      and item["content"][0].get("text") in expected), None)
         if turn is None:
-            log("awaiting_turn_reconciliation", request=key, task=f"codex://threads/{thread_id}")
+            log("awaiting_turn_reconciliation", request=request["key"], task=f"codex://threads/{thread_id}")
             return
     else:
         turn = next((turn for turn in turns if turn["id"] == request["turn_id"]), None)
@@ -863,14 +878,16 @@ def release_bump(api, source, number, tag):
     if (change.get("filename") != "Dockerfile" or change.get("status") != "modified"
             or change.get("additions") != 1 or change.get("deletions") != 1):
         return False
-    lines = (change.get("patch") or "").splitlines()
-    removed = [line[1:] for line in lines if line.startswith("-")]
-    added = [line[1:] for line in lines if line.startswith("+")]
-    prefix = f"ARG {source.version_arg}="
-    if len(removed) != 1 or not removed[0].startswith(prefix):
+    lines = (change.get("patch") or "").split("\n")
+    edits = [i for i, line in enumerate(lines) if line.startswith(("-", "+"))]
+    if len(edits) != 2 or edits[1] != edits[0] + 1:
         return False
-    old = removed[0][len(prefix):]
-    return (RELEASE_TAG.fullmatch(old) is not None and added == [prefix + tag]
+    removed, added = (lines[i].removesuffix("\r") for i in edits)
+    prefix = f"ARG {source.version_arg}="
+    if not removed.startswith("-" + prefix) or added != "+" + prefix + tag:
+        return False
+    old = removed[1 + len(prefix):]
+    return (RELEASE_TAG.fullmatch(old) is not None
             and tuple(map(int, old[1:].split("."))) < tuple(map(int, tag[1:].split("."))))
 
 
@@ -916,8 +933,8 @@ def container_candidates(api, source):
                        run_id=run_id, attempt=attempt, job_id=job_id)
 
 
-def container_prompt(source, request):
-    root = f"https://github.com/{source.repo}"
+def container_prompt(repo, request):
+    root = f"https://github.com/{repo}"
     return f"""Diagnose and repair the upstream container upgrade in {root}/pull/{request['number']}.
 Upstream tag {request['tag']}, PR head {request['head']}, attempt {request['attempt']}.
 Failed build/test job: {root}/actions/runs/{request['run_id']}/job/{request['job_id']}
@@ -930,54 +947,74 @@ def current_release(source, request, pr):
             and pr["head"]["sha"] == request["head"] and pr["head"]["ref"] == request["branch"])
 
 
-def process_container(db, api, source, state, request, app):
+def container_worktree(repo, request):
     suffix = hashlib.sha256(request["key"].encode()).hexdigest()[:20]
-    name = api.repo.split("/")[1]
-    worktree = HOME / "dev" / f"{name}-container-{suffix}"
-    phase = request["phase"]
-    if phase in {"completed", "failed", "interrupted"}:
-        pr = api.get_object(f"pulls/{request['number']}")
+    return HOME / "dev" / f"{repo.split('/')[1]}-container-{suffix}"
+
+
+def reconcile_containers(db, repo, socket):
+    # Only read native state here. In particular, recovering a thread does not
+    # authorize starting its turn until discovery confirms the failure again.
+    requests = db.execute("""SELECT * FROM requests
+        WHERE phase IN ('creating_thread','starting_turn','running')""").fetchall()
+    for request in requests:
+        try:
+            with unix_connect(str(socket), open_timeout=8) as ws:
+                app = AppServer(ws)
+                if request["phase"] == "creating_thread":
+                    recover_thread(db, request, app, container_worktree(repo, request))
+                else:
+                    reconcile_turn(db, request, app, container_prompt(repo, request))
+        except POLL_ERRORS as exc:
+            log("container_build_pending", request=request["key"], reason=error_reason(exc))
+
+
+def process_container(db, api, source, state, request, socket):
+    worktree = container_worktree(api.repo, request)
+    pr = api.get_object(f"pulls/{request['number']}")
+    if request["phase"] in {"completed", "failed", "interrupted"}:
         if pr.get("state") == "open":
             return
         if (pr.get("number") != request["number"] or not merged_pr_identity(api, pr, source.branch)
                 or pr["head"]["ref"] != request["branch"]):
             transition(db, request, "closed")
             return
-        if trunk_ci_green(api, source, pr["merge_commit_sha"]) and cleanup_task(
-                workspace_github(api.repo), app, request["thread_id"], worktree, source.branch, [pr],
-                bare=state / "commits.git"):
-            transition(db, request, "cleaned")
+        if trunk_ci_green(api, source, pr["merge_commit_sha"]):
+            with unix_connect(str(socket), open_timeout=8) as ws:
+                if cleanup_task(workspace_github(api.repo), AppServer(ws), request["thread_id"], worktree,
+                                source.branch, [pr], bare=state / "commits.git"):
+                    transition(db, request, "cleaned")
         return
-    if phase in {"queued", "creating_thread", "thread_ready"}:
-        pr = api.get_object(f"pulls/{request['number']}")
-        if not current_release(source, request, pr):
-            transition(db, request, "superseded")
-            return
-        if not release_bump(api, source, request["number"], request["tag"]):
-            return
-        checkout_commit(state, worktree, api.repo, request["head"], api.token)
-        if git(worktree, "status", "--porcelain").stdout:
-            raise InvalidRequest("unexpected local changes in release checkout")
-        if container_failure(api, source, pr) != (request["run_id"], request["attempt"], request["job_id"]):
-            return
-        current = api.get_object(f"pulls/{request['number']}")
-        if not current_release(source, request, current):
-            transition(db, request, "superseded")
-            return
-    drive_task(db, request, app, worktree, f"Repair {name} {request['tag']} container build",
-               container_prompt(source, request))
+    if not current_release(source, request, pr) or not release_bump(api, source, request["number"], request["tag"]):
+        return
+    checkout_commit(state, worktree, api.repo, request["head"], api.token)
+    if git(worktree, "status", "--porcelain").stdout:
+        raise InvalidRequest("unexpected local changes in release checkout")
+    if container_failure(api, source, pr) != (request["run_id"], request["attempt"], request["job_id"]):
+        return
+    if not current_release(source, request, api.get_object(f"pulls/{request['number']}")):
+        return
+    # Initialize a fresh connection after network and Git work, before recording
+    # any ambiguous start. A broken connection cannot poison the next request.
+    with unix_connect(str(socket), open_timeout=8) as ws:
+        title = f"Repair {api.repo.split('/')[1]} {request['tag']} container build"
+        drive_task(db, request, AppServer(ws), worktree, title, container_prompt(api.repo, request))
 
 
-def run_container_subscription(api, socket, *, dry_run=False):
+def discover_containers(api):
     if not api.token:
         raise InvalidRequest("container build discovery requires the GitHub token")
     repo = api.get_object()
     if (repo.get("archived") is not False or repo.get("disabled") is True
             or (repo.get("full_name") or "").lower() != api.repo or not repo.get("default_branch")):
-        return
+        return None, []
     source = container_source(api.repo, repo["default_branch"])
+    return source, list(container_candidates(api, source))
+
+
+def run_container_subscription(api, socket, *, dry_run=False):
     if dry_run:
-        matches = list(container_candidates(api, source))
+        _, matches = discover_containers(api)
         log("container_build_preview", repo=api.repo, matches=matches)
         return
     state = HOME / ".local/state/github-event-tasks" / api.repo / CONTAINER_EVENT
@@ -993,22 +1030,30 @@ def run_container_subscription(api, socket, *, dry_run=False):
                 key TEXT PRIMARY KEY, number INTEGER, head TEXT, branch TEXT, tag TEXT,
                 run_id INTEGER, attempt INTEGER, job_id INTEGER, phase TEXT DEFAULT 'queued',
                 thread_id TEXT, turn_id TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-            for candidate in container_candidates(api, source):
+            reconcile_containers(db, api.repo, socket)
+            try:
+                source, matches = discover_containers(api)
+            except GitHubError as exc:
+                log("github_discovery_failed", repo=api.repo, reason=str(exc))
+                return
+            if source is None:
+                return
+            eligible = {candidate["key"] for candidate in matches}
+            for candidate in matches:
                 db.execute("""INSERT INTO requests (key, number, head, branch, tag, run_id, attempt, job_id)
                     VALUES (:key, :number, :head, :branch, :tag, :run_id, :attempt, :job_id)
                     ON CONFLICT(key) DO UPDATE SET run_id=excluded.run_id, attempt=excluded.attempt,
                     job_id=excluded.job_id WHERE phase IN ('queued','creating_thread','thread_ready')""", candidate)
             db.commit()
-            requests = db.execute("SELECT * FROM requests WHERE phase NOT IN ('superseded','cleaned','closed')").fetchall()
-            if not requests:
-                return
-            with unix_connect(str(socket), open_timeout=8) as ws:
-                app = AppServer(ws)
-                for request in requests:
-                    try:
-                        process_container(db, api, source, state, request, app)
-                    except (*POLL_ERRORS, subprocess.SubprocessError) as exc:
-                        log("container_build_pending", request=request["key"], reason=error_reason(exc))
+            requests = db.execute("""SELECT * FROM requests
+                WHERE phase IN ('queued','thread_ready','completed','failed','interrupted')""").fetchall()
+            for request in requests:
+                if request["phase"] in {"queued", "thread_ready"} and request["key"] not in eligible:
+                    continue
+                try:
+                    process_container(db, api, source, state, request, socket)
+                except (*POLL_ERRORS, subprocess.SubprocessError) as exc:
+                    log("container_build_pending", request=request["key"], reason=error_reason(exc))
 
 
 HANDLERS = {MERGE_EVENT: run_merge_subscription, CONTAINER_EVENT: run_container_subscription}
