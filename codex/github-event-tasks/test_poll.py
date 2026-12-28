@@ -27,7 +27,7 @@ class PauseTests(unittest.TestCase):
 
         with patch("sys.argv", ["github-event-tasks", "--status"]):
             poll.main()
-        log.assert_called_once_with("github_event_poll_override", paused=True)
+        log.assert_any_call("github_event_poll_override", paused=True)
 
         for entry, options, name in (
             (poll.main, [], "github_events"),
@@ -209,7 +209,9 @@ class SubscriptionTests(unittest.TestCase):
         """)
         socket = Path("/tmp/test-codex.sock")
         merge_handler = Mock(side_effect=[poll.GitHubError("GitHub API HTTP 403"), None])
-        with patch.dict(poll.HANDLERS, {poll.MERGE_EVENT: merge_handler}), patch.object(poll, "log") as log:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (patch.dict(poll.HANDLERS, {poll.MERGE_EVENT: merge_handler}), patch.object(poll, "log") as log,
+              patch.object(poll, "HOME", home)):
             poll.poll_subscriptions(subscriptions, socket, "fixture-token")
         self.assertEqual([call.args[0].repo for call in merge_handler.call_args_list],
                          ["treyturner/o_c-phazerville", "treyturner/someotherrepo"])

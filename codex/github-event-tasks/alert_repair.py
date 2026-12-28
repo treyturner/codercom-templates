@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from alert_graph import DEPENDENCIES, LockLoader, NAME, NPM, graph, improvements, unique
-from poll import HOME, InvalidRequest
+from poll import HOME, InvalidRequest, operation_timeout
 
 
 class ResolverUnavailable(InvalidRequest):
@@ -35,7 +36,9 @@ def node_binaries(manifest):
         command.extend(["--tool", f"node@{engine}"])
     try:
         result = subprocess.run(command, cwd="/", env={"HOME": str(HOME), "PATH": os.defpath, "MISE_OFFLINE": "1"},
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, timeout=operation_timeout(10))
+    except subprocess.TimeoutExpired as exc:
+        raise ResolverUnavailable("mise runtime lookup timed out") from exc
     except OSError as exc:
         raise ResolverUnavailable("check the workspace mise installation") from exc
     node = Path(result.stdout.strip())
@@ -84,14 +87,28 @@ def resolve(path, manifest_text, original, workspace, names):
                 (root / "pnpm-workspace.yaml").write_text(workspace)
             command = [str(binaries / "node"), str(executable), "update", "--depth", str(len(before)),
                        "--lockfile-only", "--ignore-scripts"]
-        # The Coder script owns the overall deadline. Never pass repository config,
-        # GitHub credentials or the workspace environment through to the resolver.
-        result = subprocess.run([*command, *sorted(names)], cwd=root, env=env, capture_output=True)
-        if result.returncode:
-            raise ResolverUnavailable(f"lockfile resolver failed ({result.returncode}), check registry access and toolchain")
+        run_resolver([*command, *sorted(names)], root, env)
         if json.loads((root / "package.json").read_text()) != manifest:
             raise InvalidRequest("manifest changes require review")
         return (root / path).read_text()
+
+
+def run_resolver(command, root, env):
+    # Use only the isolated registry configuration and bound the subprocess
+    # group so a child cannot outlive its scratch directory after timeout.
+    timeout = operation_timeout(60)
+    with subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise ResolverUnavailable("lockfile resolver timed out, check registry access and toolchain") from exc
+    if code:
+        raise ResolverUnavailable(f"lockfile resolver failed ({code}), check registry access and toolchain")
 
 
 def candidate(plan):

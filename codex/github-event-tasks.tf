@@ -64,6 +64,7 @@ resource "coder_script" "keep_workflows_alive" {
   run_on_start       = true
   start_blocks_login = false
   cron               = "CRON_TZ=UTC 0 17 3 * * *"
+  timeout            = 270
 
   script = <<-BASH
     #!/bin/bash

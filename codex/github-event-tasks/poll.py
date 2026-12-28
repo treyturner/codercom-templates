@@ -22,7 +22,9 @@ import tempfile
 import time
 import zipfile
 import zlib
-from contextlib import closing
+from bisect import bisect_right
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
@@ -30,7 +32,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.sync.client import unix_connect
 
 PHAZERVILLE = "treyturner/O_C-Phazerville"
@@ -54,6 +56,21 @@ THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PHAZERVILLE_RESOLUTION = """Resolve the upstream Phazerville merge conflicts in this worktree. Inspect the fork and upstream changes and preserve both the fork's intended custom behavior and upstream improvements. Run the relevant firmware builds and build-request checks from .github/workflows/firmware.yml, including the LTO and no-LTO configurations."""
 MERGE_RESOLUTION = """Resolve the upstream merge conflicts in this worktree. Inspect both sides and preserve the fork's intended behavior and the upstream changes. Run the relevant repository build and tests."""
 LOCAL_ONLY = """Leave a reviewable diff in this worktree and report the checks and their results, including any blockers. Keep the changes local and uncommitted. Do not finish or commit the merge, push, open a pull request, or publish a release."""
+PASS_SECONDS = 240
+REPO_SECONDS = 80
+APP_RESPONSE_LIMIT = 4 * 1024 * 1024
+APP_OVERLOADED = -32001
+REPO_READ = {"metadata": "read", "contents": "read", "pull_requests": "read"}
+CONTAINER_READ = {**REPO_READ, "actions": "read"}
+STACK_READ = {**CONTAINER_READ, "checks": "read", "statuses": "read"}
+ALERT_READ = {**REPO_READ, "vulnerability_alerts": "read"}
+ALERT_OBSERVE = {**ALERT_READ, "actions": "read", "checks": "read"}
+PR_WRITE = {"metadata": "read", "pull_requests": "write"}
+ALERT_PUBLISH = {**PR_WRITE, "contents": "write"}
+STACK_PUBLISH = {**ALERT_PUBLISH, "workflows": "write"}
+CONTENTS_WRITE = {"metadata": "read", "contents": "write"}
+_deadline = ContextVar("poll_deadline", default=math.inf)
+_schedule = ContextVar("poll_schedule", default=None)
 
 
 @dataclass(frozen=True)
@@ -71,6 +88,10 @@ class InvalidRequest(Exception):
     pass
 
 
+class PollDeadline(Exception):
+    pass
+
+
 class GitHubError(Exception):
     def __init__(self, message, *, status=None, retry_at=None):
         super().__init__(message)
@@ -82,6 +103,10 @@ class RpcError(Exception):
     def __init__(self, message, *, code=None):
         super().__init__(message)
         self.code = code
+
+
+class AppTransportError(WebSocketException):
+    pass
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -102,6 +127,96 @@ def polling_paused(poller):
         return False
     log("github_event_poll_disabled_override", poller=poller)
     return True
+
+
+def operation_timeout(maximum):
+    remaining = min(maximum, _deadline.get() - time.monotonic())
+    if remaining <= 0:
+        raise PollDeadline()
+    return remaining
+
+
+@contextmanager
+def time_budget(seconds):
+    mark = _deadline.set(min(_deadline.get(), time.monotonic() + seconds))
+    try:
+        yield
+    finally:
+        _deadline.reset(mark)
+
+
+@contextmanager
+def scheduled_pass(poller, *, persist=True):
+    try:
+        with time_budget(PASS_SECONDS):
+            if not persist:
+                yield None
+                return
+            path = pause_file().with_name("schedule.sqlite3")
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path, timeout=1, isolation_level=None)) as db:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS cursors (poller TEXT PRIMARY KEY, first_repo TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS cooldowns (credential TEXT PRIMARY KEY, retry_at INTEGER NOT NULL);
+                """)
+                db.execute("DELETE FROM cooldowns WHERE retry_at <= ?", (time.time(),))
+                mark = _schedule.set((db, {}))
+                try:
+                    yield db
+                finally:
+                    _schedule.reset(mark)
+    except PollDeadline:
+        log("poll_deadline_reached", poller=poller)
+
+
+@contextmanager
+def repository_budget(repo, poller):
+    operation_timeout(REPO_SECONDS)
+    try:
+        with time_budget(REPO_SECONDS):
+            yield
+    except PollDeadline:
+        log("repository_deadline_reached", repo=repo, poller=poller)
+
+
+def rotated_repositories(repos, poller, db):
+    ordered = sorted(repos)
+    if db is None or not ordered:
+        return ordered
+    row = db.execute("SELECT first_repo FROM cursors WHERE poller = ?", (poller,)).fetchone()
+    start = bisect_right(ordered, row[0]) % len(ordered) if row else 0
+    db.execute("INSERT OR REPLACE INTO cursors VALUES (?, ?)", (poller, ordered[start]))
+    return ordered[start:] + ordered[:start]
+
+
+def register_credential(token, identity):
+    if schedule := _schedule.get():
+        schedule[1][token] = identity
+
+
+def credential_key(token):
+    if schedule := _schedule.get():
+        if token in schedule[1]:
+            return schedule[1][token]
+    return "workspace:" + hashlib.sha256(token.encode()).hexdigest() if token else "anonymous"
+
+
+def retry_deadline(credential):
+    if schedule := _schedule.get():
+        row = schedule[0].execute("SELECT retry_at FROM cooldowns WHERE credential = ?", (credential,)).fetchone()
+        if row and row[0] > time.time():
+            return row[0]
+    return None
+
+
+def record_cooldown(credential, deadline):
+    if schedule := _schedule.get():
+        schedule[0].execute("""INSERT INTO cooldowns VALUES (?, ?) ON CONFLICT(credential)
+            DO UPDATE SET retry_at = MAX(cooldowns.retry_at, excluded.retry_at)""", (credential, deadline))
+
+
+def app_server_socket():
+    return Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "app-server-control/app-server-control.sock"
 
 
 def positive_id(value):
@@ -209,7 +324,10 @@ class GitHub:
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def request(self, path, limit=2_000_000, download=False, method="GET", payload=None):
+    def request(self, path, limit=2_000_000, download=False, method="GET", payload=None, *, before_send=None):
+        credential = credential_key(self.token)
+        if retry_at := retry_deadline(credential):
+            raise GitHubError("GitHub credential is cooling down", retry_at=retry_at)
         base = "https://api.github.com"
         if self.repo is not None:
             base = f"{base}/repos/{self.repo}"
@@ -223,22 +341,37 @@ class GitHub:
             body = json.dumps(payload).encode()
         try:
             try:
-                response = self.opener.open(Request(url, data=body, headers=headers, method=method), timeout=20)
+                request = Request(url, data=body, headers=headers, method=method)
+                timeout = operation_timeout(20)
+                if before_send is not None:
+                    # Local preflight can defer an unsent write. From this
+                    # point on, a lost reply requires reconciliation.
+                    before_send()
+                response = self.opener.open(request, timeout=timeout)
             except HTTPError as exc:
                 with exc:
                     if download and exc.code == 302:
                         location = exc.headers.get("Location", "")
                     else:
-                        raise github_http_error(exc) from None
+                        error = github_http_error(exc)
+                        if error.retry_at is not None:
+                            record_cooldown(credential, error.retry_at)
+                        raise error from None
                 target = urlsplit(location)
                 host = target.hostname or ""
                 if (target.scheme != "https" or target.username or target.password
                         or not host.endswith((".blob.core.windows.net", ".actions.githubusercontent.com"))):
                     raise GitHubError("unexpected GitHub artifact download host")
                 # GitHub handles blob authorization in the signed URL.
-                response = self.opener.open(Request(location), timeout=20)
+                response = self.opener.open(Request(location), timeout=operation_timeout(20))
             with response:
-                data = response.read(limit + 1)
+                data = bytearray()
+                while len(data) <= limit:
+                    operation_timeout(20)
+                    chunk = response.read1(min(65_536, limit + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
                 status = response.status
                 link = response.headers.get("Link", "")
         except HTTPError as exc:
@@ -250,7 +383,7 @@ class GitHub:
             if download:
                 raise InvalidRequest("artifact exceeds size limit")
             raise GitHubError("GitHub API response exceeds size limit")
-        return data, status, link
+        return bytes(data), status, link
 
     def get(self, path="", limit=2_000_000, download=False):
         data, _, _ = self.request(path, limit, download)
@@ -262,8 +395,8 @@ class GitHub:
             raise GitHubError("expected a GitHub API object")
         return data
 
-    def write(self, method, path, payload):
-        data, _, _ = self.request(path, method=method, payload=payload)
+    def write(self, method, path, payload, *, before_send=None):
+        data, _, _ = self.request(path, method=method, payload=payload, before_send=before_send)
         return github_json(data)
 
     def collection(self, path, key=None):
@@ -299,6 +432,65 @@ class GitHub:
             page += 1
 
 
+def private_file(path):
+    if not path.is_file() or stat.S_IMODE(path.stat().st_mode) != 0o600:
+        raise InvalidRequest(f"{path.name} must be a private 0600 file")
+    return path
+
+
+def app_token(repo, permissions, *, home=None):
+    if not valid_repo(repo) or not permissions:
+        raise InvalidRequest("installation tokens require one repository and explicit permissions")
+    config = (HOME if home is None else home) / ".config/github-event-tasks"
+    try:
+        app_id = private_file(config / "dependabot-app-id").read_text().strip()
+        key = private_file(config / "dependabot-app.pem")
+    except (OSError, ValueError) as exc:
+        raise InvalidRequest("cannot read the GitHub App credentials") from exc
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", app_id):
+        raise InvalidRequest("invalid GitHub App ID")
+
+    def encoded(value):
+        return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+    now = int(time.time())
+    claims = json.dumps({"iat": now - 60, "exp": now + 480, "iss": app_id}).encode()
+    message = encoded(b'{"alg":"RS256","typ":"JWT"}') + b"." + encoded(claims)
+    try:
+        result = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(key)], input=message, capture_output=True,
+            timeout=operation_timeout(15),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise InvalidRequest("GitHub App JWT signing timed out") from exc
+    if result.returncode or not result.stdout:
+        raise InvalidRequest("cannot sign a GitHub App JWT")
+    jwt = (message + b"." + encoded(result.stdout)).decode("ascii")
+    register_credential(jwt, f"app:{app_id}")
+    app = GitHub(None, jwt)
+    installation = app.get_object(f"repos/{repo}/installation")
+    installation_id = installation.get("id")
+    owner, name = repo.lower().split("/")
+    if (not positive_id(installation_id)
+            or ((installation.get("account") or {}).get("login") or "").lower() != owner):
+        raise InvalidRequest("GitHub App installation does not match the subscribed owner")
+    identity = f"installation:{app_id}:{installation_id}"
+    register_credential(jwt, identity)
+    payload = {"repositories": [name], "permissions": permissions}
+    response = app.write("POST", f"app/installations/{installation_id}/access_tokens", payload)
+    if response.get("permissions") != permissions:
+        raise InvalidRequest("installation token permissions do not match the worker profile")
+    token = response.get("token")
+    if not isinstance(token, str) or not token or "\n" in token:
+        raise InvalidRequest("GitHub App did not return an installation token")
+    register_credential(token, identity)
+    return token
+
+
+def installation_github(repo, permissions):
+    return GitHub(repo, app_token(repo, permissions))
+
+
 def merge_source(github):
     if github.repo.lower() == PHAZERVILLE.lower():
         return PHAZERVILLE_SOURCE
@@ -317,7 +509,13 @@ def connect_task_db(path):
     db.row_factory = sqlite3.Row
     db.execute("""CREATE TABLE IF NOT EXISTS start_retries (
         key TEXT PRIMARY KEY NOT NULL, rejections INTEGER NOT NULL, retry_at REAL NOT NULL)""")
+    db.execute("CREATE TABLE IF NOT EXISTS pending_reasons (key TEXT PRIMARY KEY, reason TEXT NOT NULL)")
     return db
+
+
+def pending_reason(db, request, reason):
+    db.execute("INSERT OR REPLACE INTO pending_reasons VALUES (?, ?)", (request["key"], reason))
+    db.commit()
 
 
 def due_requests(db, *phases):
@@ -392,26 +590,37 @@ def transition(db, request, phase, thread_id=None, turn_id=None):
     db.execute("""UPDATE requests SET phase = ?, thread_id = COALESCE(?, thread_id),
                   turn_id = COALESCE(?, turn_id), updated_at = CURRENT_TIMESTAMP WHERE key = ?""",
                (phase, thread_id, turn_id, request["key"]))
+    db.execute("DELETE FROM pending_reasons WHERE key = ?", (request["key"],))
     db.commit()
     thread_id = thread_id or request["thread_id"]
     link = f"codex://threads/{thread_id}" if thread_id else None
     log(phase, request=request["key"], run=request["run_id"], task=link, turn=turn_id)
 
 
-def git(cwd, *args, check=True, token=None):
-    env = {"HOME": str(HOME), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
+def hardened_git(cwd, *args, home, timeout, check=True, token=None, identity=None):
+    env = {"HOME": str(home), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
-    options = ["-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false",
+    options = ["-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false", "-c", "maintenance.auto=false",
                "-c", "credential.helper=", "-c", "http.followRedirects=false"]
+    if identity:
+        name, email = identity
+        options.extend(["-c", f"user.name={name}", "-c", f"user.email={email}"])
     if token:
         env["GITHUB_EVENT_TOKEN"] = token
-        helper = ('!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" '
-                  '"$GITHUB_EVENT_TOKEN"; fi; }; f')
+        helper = ('!f() { [ "$1" = get ] || exit 0; protocol= host=; '
+                  'while IFS= read -r line && [ -n "$line" ]; do case "$line" in '
+                  'protocol=*) protocol=$line;; host=*) host=$line;; esac; done; '
+                  'if [ "$protocol" = protocol=https ] && [ "$host" = host=github.com ]; then '
+                  'printf "username=x-access-token\\npassword=%s\\n" "$GITHUB_EVENT_TOKEN"; fi; }; f')
         options.extend(["-c", f"credential.helper={helper}"])
     return subprocess.run(
         ("git", "--no-replace-objects", *options, "-C", str(cwd), *args),
-        capture_output=True, text=True, errors="replace", env=env, check=check, timeout=90,
+        capture_output=True, text=True, errors="replace", env=env, check=check, timeout=operation_timeout(timeout),
     )
+
+
+def git(cwd, *args, check=True, token=None):
+    return hardened_git(cwd, *args, home=HOME, timeout=90, check=check, token=token)
 
 
 def merged_pr_identity(api, pr, base):
@@ -426,10 +635,10 @@ def merged_pr_identity(api, pr, base):
 
 
 def idle_thread(app, thread_id, worktree):
-    thread = app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+    thread = thread_history(app, thread_id)
     if thread["id"] != thread_id or thread["cwd"] != str(worktree):
         raise InvalidRequest("unexpected task identity for cleanup")
-    return not any(turn.get("status") == "inProgress" for turn in thread["turns"])
+    return not live_turn(thread["turns"])
 
 
 def archive_thread(app, thread_id, worktree):
@@ -577,6 +786,17 @@ def prepare_worktree(source, state, worktree, request):
     return merging == upstream and bool(git(worktree, "ls-files", "-u").stdout)
 
 
+@contextmanager
+def app_server(socket):
+    try:
+        connection = unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1,
+                                  max_size=APP_RESPONSE_LIMIT, max_queue=4)
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise AppTransportError("App Server socket unavailable") from exc
+    with connection as ws:
+        yield AppServer(ws)
+
+
 class AppServer:
     def __init__(self, ws):
         self.ws = ws
@@ -587,17 +807,34 @@ class AppServer:
 
     def call(self, method, params):
         self.message_id += 1
-        self.ws.send(json.dumps({"id": self.message_id, "method": method, "params": params}))
-        deadline = time.monotonic() + 20
-        while True:
-            response = json.loads(self.ws.recv(timeout=max(0, deadline - time.monotonic())))
-            if response.get("id") == self.message_id and "method" not in response:
-                if "error" in response:
+        deadline = min(time.monotonic() + 20, _deadline.get())
+        try:
+            self.ws.send(json.dumps({"id": self.message_id, "method": method, "params": params}))
+            while (remaining := deadline - time.monotonic()) > 0:
+                response = json.loads(self.ws.recv(timeout=remaining))
+                if not isinstance(response, dict):
+                    raise AppTransportError(f"{method} returned an invalid RPC envelope")
+                if type(response.get("id")) is not int or response["id"] != self.message_id or "method" in response:
+                    continue
+                if "error" in response and "result" not in response:
                     error = response["error"]
                     code = error.get("code") if isinstance(error, dict) else None
                     code = code if type(code) is int else None
                     raise RpcError(f"{method} returned RPC error {code}", code=code)
-                return response["result"]
+                if "result" in response and "error" not in response:
+                    return response["result"]
+                raise AppTransportError(f"{method} returned an invalid RPC envelope")
+            raise TimeoutError()
+        except ConnectionClosed as exc:
+            if any(close and close.code == 1009 for close in (exc.sent, exc.rcvd)):
+                raise AppTransportError(
+                    f"{method} exceeded the {APP_RESPONSE_LIMIT // (1024 * 1024)} MiB App Server message limit"
+                ) from exc
+            raise AppTransportError(f"{method} disconnected before its reply was confirmed") from exc
+        except TimeoutError as exc:
+            raise AppTransportError(f"{method} timed out before its reply was confirmed") from exc
+        except (ValueError, RecursionError) as exc:
+            raise AppTransportError(f"{method} returned invalid RPC JSON") from exc
 
     def find_thread(self, worktree):
         matches = set()
@@ -616,6 +853,28 @@ class AppServer:
         if len(matches) > 1:
             raise RpcError("multiple native threads found for worktree")
         return next(iter(matches), None)
+
+
+def thread_history(app, thread_id):
+    # This socket can be backed by a legacy thread store without pagination.
+    # Full history is required to match a lost turn/start by its exact prompt.
+    return app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+
+
+def live_turn(turns):
+    return any(turn.get("status") == "inProgress" for turn in turns)
+
+
+def turn_matching_prompt(turns, *prompts):
+    return next((turn for turn in turns for item in turn.get("items", [])
+                 if item.get("type") == "userMessage" and len(item.get("content", [])) == 1
+                 and item["content"][0].get("text") in prompts), None)
+
+
+def overload_backoff(previous):
+    rejections = previous + 1
+    window = 900 * 2 ** min(rejections - 1, 2)
+    return rejections, time.time() + random.uniform(window / 2, window)
 
 
 def merge_prompt(resolution, source, request, suffix):
@@ -676,6 +935,7 @@ def recover_thread(db, request, app, worktree):
 
 
 def start_rpc(db, request, app, method, params):
+    operation_timeout(20)
     sending, ready = {
         "thread/start": ("creating_thread", "queued"),
         "turn/start": ("starting_turn", "thread_ready"),
@@ -688,12 +948,9 @@ def start_rpc(db, request, app, method, params):
         return app.call(method, params)
     except RpcError as exc:
         # Only a confirmed ingress rejection proves the start never ran.
-        if exc.code != -32001:
+        if exc.code != APP_OVERLOADED:
             raise
-        rejections = previous[0] + 1 if previous else 1
-        # One poll interval initially, doubling to an hour with equal jitter.
-        window = 900 * 2 ** min(rejections - 1, 2)
-        retry_at = time.time() + random.uniform(window / 2, window)
+        rejections, retry_at = overload_backoff(previous[0] if previous else 0)
         db.execute("INSERT INTO start_retries (key, rejections, retry_at) VALUES (?, ?, ?)",
                    (key, rejections, retry_at))
         transition(db, request, ready, thread_id)
@@ -736,12 +993,10 @@ def drive_task(db, request, app, worktree, title, prompt, previous_prompt=None):
 
 def reconcile_turn(db, request, app, prompt, previous_prompt=None):
     phase, thread_id = request["phase"], request["thread_id"]
-    turns = app.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
+    turns = thread_history(app, thread_id)["turns"]
     if phase == "starting_turn":
         expected = (prompt, previous_prompt) if previous_prompt else (prompt,)
-        turn = next((turn for turn in turns for item in turn["items"]
-                     if item["type"] == "userMessage" and len(item["content"]) == 1
-                     and item["content"][0].get("text") in expected), None)
+        turn = turn_matching_prompt(turns, *expected)
         if turn is None:
             log("awaiting_turn_reconciliation", request=request["key"], task=f"codex://threads/{thread_id}")
             return
@@ -779,7 +1034,7 @@ def trunk_ci_green(api, source, sha):
 
 def workspace_github(repo):
     result = subprocess.run(["gh", "auth", "token", "--hostname", "github.com"],
-                            capture_output=True, text=True, timeout=15)
+                            capture_output=True, text=True, timeout=operation_timeout(15))
     token = result.stdout.strip()
     if result.returncode or not token or "\n" in token:
         raise InvalidRequest("workspace GitHub CLI authentication unavailable for task cleanup")
@@ -814,8 +1069,7 @@ def poll(db, source, state, socket, replay):
                                              "AND phase IN ('completed', 'interrupted', 'failed')").fetchall()
     if not requests and not finished:
         return
-    with unix_connect(str(socket), open_timeout=8) as ws:
-        app = AppServer(ws)
+    with app_server(socket) as app:
         for request in requests:
             try:
                 process(db, source, state, request, app, replay)
@@ -824,12 +1078,17 @@ def poll(db, source, state, socket, replay):
                 transition(db, request, "rejected")
             except (subprocess.SubprocessError, RpcError) as exc:
                 reason = str(exc) if isinstance(exc, RpcError) else "Git command failed or timed out"
+                pending_reason(db, request, reason)
                 log("retry_request", request=request["key"], reason=reason)
+            except AppTransportError as exc:
+                pending_reason(db, request, str(exc))
+                raise
         for request in finished:
             try:
                 cleanup_merge_request(db, source, state, request, app)
             except (InvalidRequest, GitHubError, OSError, subprocess.SubprocessError, RpcError) as exc:
                 reason = str(exc) if isinstance(exc, (InvalidRequest, GitHubError, RpcError)) else type(exc).__name__
+                pending_reason(db, request, reason)
                 log("event_cleanup_pending", request=request["key"], reason=reason)
 
 
@@ -1008,13 +1267,13 @@ def reconcile_containers(db, repo, socket):
         WHERE phase IN ('creating_thread','starting_turn','running')""").fetchall()
     for request in requests:
         try:
-            with unix_connect(str(socket), open_timeout=8) as ws:
-                app = AppServer(ws)
+            with app_server(socket) as app:
                 if request["phase"] == "creating_thread":
                     recover_thread(db, request, app, container_worktree(repo, request))
                 else:
                     reconcile_turn(db, request, app, container_prompt(repo, request))
         except POLL_ERRORS as exc:
+            pending_reason(db, request, error_reason(exc))
             log("container_build_pending", request=request["key"], reason=error_reason(exc))
 
 
@@ -1029,8 +1288,8 @@ def process_container(db, api, source, state, request, socket):
             transition(db, request, "closed")
             return
         if trunk_ci_green(api, source, pr["merge_commit_sha"]):
-            with unix_connect(str(socket), open_timeout=8) as ws:
-                if cleanup_task(workspace_github(api.repo), AppServer(ws), request["thread_id"], worktree,
+            with app_server(socket) as app:
+                if cleanup_task(installation_github(api.repo, CONTENTS_WRITE), app, request["thread_id"], worktree,
                                 source.branch, [pr], bare=state / "commits.git"):
                     transition(db, request, "cleaned")
         return
@@ -1045,9 +1304,9 @@ def process_container(db, api, source, state, request, socket):
         return
     # Initialize a fresh connection after network and Git work, before recording
     # any ambiguous start. A broken connection cannot poison the next request.
-    with unix_connect(str(socket), open_timeout=8) as ws:
+    with app_server(socket) as app:
         title = f"Repair {api.repo.split('/')[1]} {request['tag']} container build"
-        drive_task(db, request, AppServer(ws), worktree, title, container_prompt(api.repo, request))
+        drive_task(db, request, app, worktree, title, container_prompt(api.repo, request))
 
 
 def discover_containers(api):
@@ -1061,12 +1320,13 @@ def discover_containers(api):
     return source, list(container_candidates(api, source))
 
 
-def run_container_subscription(api, socket, *, dry_run=False):
+def run_container_subscription(repo, socket, *, dry_run=False):
     if dry_run:
+        api = installation_github(repo, CONTAINER_READ)
         _, matches = discover_containers(api)
-        log("container_build_preview", repo=api.repo, matches=matches)
+        log("container_build_preview", repo=repo, matches=matches)
         return
-    state = HOME / ".local/state/github-event-tasks" / api.repo / CONTAINER_EVENT
+    state = HOME / ".local/state/github-event-tasks" / repo / CONTAINER_EVENT
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "poll.lock").open("a") as lock:
         try:
@@ -1078,11 +1338,12 @@ def run_container_subscription(api, socket, *, dry_run=False):
                 key TEXT PRIMARY KEY, number INTEGER, head TEXT, branch TEXT, tag TEXT,
                 run_id INTEGER, attempt INTEGER, job_id INTEGER, phase TEXT DEFAULT 'queued',
                 thread_id TEXT, turn_id TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-            reconcile_containers(db, api.repo, socket)
+            reconcile_containers(db, repo, socket)
             try:
+                api = installation_github(repo, CONTAINER_READ)
                 source, matches = discover_containers(api)
             except GitHubError as exc:
-                log("github_discovery_failed", repo=api.repo, reason=str(exc))
+                log("github_discovery_failed", repo=repo, reason=str(exc))
                 return
             if source is None:
                 return
@@ -1100,6 +1361,7 @@ def run_container_subscription(api, socket, *, dry_run=False):
                 try:
                     process_container(db, api, source, state, request, socket)
                 except (*POLL_ERRORS, subprocess.SubprocessError) as exc:
+                    pending_reason(db, request, error_reason(exc))
                     log("container_build_pending", request=request["key"], reason=error_reason(exc))
 
 
@@ -1108,7 +1370,9 @@ POLL_ERRORS = (WebSocketException, RpcError, OSError, GitHubError, InvalidReques
 
 
 def error_reason(exc):
-    return str(exc) if isinstance(exc, (RpcError, GitHubError, InvalidRequest)) else type(exc).__name__
+    if isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+        return "required socket or local resource unavailable"
+    return str(exc) if isinstance(exc, (RpcError, AppTransportError, GitHubError, InvalidRequest)) else type(exc).__name__
 
 
 def maintenance_failure(exc, operation, **context):
@@ -1201,51 +1465,72 @@ def keep_workflows_alive(subscriptions, dry_run):
         return
     include_owned = OWNER_SUBSCRIPTION in repos
     repos.discard(OWNER_SUBSCRIPTION)
+    if dry_run:
+        with scheduled_pass("keep_workflows_alive", persist=False):
+            maintain_repositories(repos, include_owned, token, dry_run, None)
+        return
     state = HOME / ".local/state/github-event-tasks/keep-workflows-alive"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cooldown = state / "rate-limit-until"
     with (state / "poll.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             log("workflow_maintenance_already_running")
             return
-        try:
-            retry_at = int(cooldown.read_text())
-        except (FileNotFoundError, ValueError):
-            retry_at = 0
-        if retry_at > time.time():
-            log("workflow_maintenance_deferred", retry_at=retry_at)
-            return
-        try:
-            if include_owned:
+        with scheduled_pass("keep_workflows_alive") as db:
+            # Import the pre-upgrade maintenance deadline once. The old file
+            # had only the workspace token as its caller.
+            legacy = state / "rate-limit-until"
+            try:
+                deadline = int(legacy.read_text())
+            except (FileNotFoundError, ValueError):
+                deadline = 0
+            if deadline > time.time():
+                record_cooldown(credential_key(token), deadline)
+            legacy.unlink(missing_ok=True)
+            if retry_at := retry_deadline(credential_key(token)):
+                log("workflow_maintenance_deferred", retry_at=retry_at)
+                return
+            maintain_repositories(repos, include_owned, token, dry_run, db)
+
+
+def maintain_repositories(repos, include_owned, token, dry_run, db):
+    try:
+        if include_owned:
+            with repository_budget(OWNER_SUBSCRIPTION, "keep_workflows_alive"):
                 try:
                     repos.update(owned_repositories(GitHub(None, token)))
                 except GitHubError as exc:
                     maintenance_failure(exc, "list_owned_repositories")
-            for repo in sorted(repos):
+        for repo in rotated_repositories(repos, "keep_workflows_alive", db):
+            with repository_budget(repo, "keep_workflows_alive"):
                 maintain_repository(GitHub(repo, token), dry_run)
-        except GitHubError as exc:
-            # A pass stops after an authentication failure or rate limit.
-            if exc.retry_at is not None:
-                staged = cooldown.with_suffix(".tmp")
-                staged.write_text(str(exc.retry_at))
-                staged.replace(cooldown)
+    except GitHubError:
+        # maintenance_failure already reports the error. Stop on 401 or rate limiting.
+        return
 
 
 def poll_subscriptions(subscriptions, socket, token):
-    for repo, events in subscriptions.items():
-        for event in sorted(events):
-            if event in {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT}:
-                continue
-            handler = HANDLERS.get(event)
-            if handler is None:
-                log("unsupported_event", repo=repo, event_type=event)
-                continue
-            try:
-                handler(GitHub(repo, token), socket)
-            except (*POLL_ERRORS, sqlite3.Error) as exc:
-                log("subscription_failed", repo=repo, event_type=event, reason=error_reason(exc))
+    deferred_events = {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT}
+    repos = {repo: events - deferred_events for repo, events in subscriptions.items() if events - deferred_events}
+    if not repos:
+        return
+    with scheduled_pass("github_events") as db:
+        for repo in rotated_repositories(repos, "github_events", db):
+            with repository_budget(repo, "github_events"):
+                for event in sorted(repos[repo]):
+                    operation_timeout(REPO_SECONDS)
+                    handler = HANDLERS.get(event)
+                    if handler is None:
+                        log("unsupported_event", repo=repo, event_type=event)
+                        continue
+                    try:
+                        if event == CONTAINER_EVENT:
+                            handler(repo, socket)
+                        else:
+                            handler(GitHub(repo, token), socket)
+                    except (*POLL_ERRORS, sqlite3.Error) as exc:
+                        log("subscription_failed", repo=repo, event_type=event, reason=error_reason(exc))
 
 
 def github_token():
@@ -1267,6 +1552,93 @@ def github_token():
     return None
 
 
+def read_ledger(path):
+    return sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
+
+
+def pending_requests(db, socket_ready):
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    reasons = dict(db.execute("SELECT * FROM pending_reasons")) if "pending_reasons" in tables else {}
+    retries = (dict(db.execute("SELECT key, retry_at FROM start_retries WHERE retry_at > ?", (time.time(),)))
+               if "start_retries" in tables else {})
+    phases = {
+        "queued": "waiting for dispatch and current GitHub eligibility",
+        "thread_ready": "waiting to start the turn after current eligibility checks",
+        "creating_thread": "awaiting thread reconciliation by checkout",
+        "starting_turn": "awaiting turn reconciliation by saved prompt",
+        "running": "waiting for the turn to finish",
+        "completed": "waiting for verified merge and cleanup",
+        "failed": "review failed turn and eventual cleanup",
+        "interrupted": "review interrupted turn and eventual cleanup",
+    }
+    for key, phase, thread, age in db.execute(
+            "SELECT key, phase, thread_id, unixepoch('now') - unixepoch(updated_at) FROM requests ORDER BY rowid"):
+        if phase not in phases:
+            continue
+        retry_at = retries.get(key)
+        reason = ("App Server overload backoff" if retry_at else
+                  "App Server socket unavailable" if not socket_ready else reasons.get(key, phases[phase]))
+        log("github_event_pending", request=key, phase=phase, age_seconds=age,
+            reason=reason, retry_at=retry_at, task=f"codex://threads/{thread}" if thread else None)
+
+
+def pending_batches(db, socket_ready):
+    for (record,) in db.execute("SELECT record FROM batches ORDER BY rowid"):
+        batch = json.loads(record)
+        phase = batch["phase"]
+        if phase in {"closed", "superseded"} or (phase == "complete" and batch.get("cleanup_done")):
+            continue
+        unsent = [entry["state"] for entry in batch.get("notices", {}).values() if entry["state"] != "sent"]
+        if phase == "complete" and not (unsent or (batch.get("merge_sha") and batch.get("thread"))):
+            continue
+        since = batch.get("phase_since", batch.get("created"))
+        reason = batch.get("blocked") or (
+            "App Server socket unavailable" if not socket_ready else
+            "awaiting thread reconciliation by checkout" if batch.get("creating_thread") and not batch.get("thread") else
+            "awaiting notice reconciliation by saved prompt" if "sending" in unsent else
+            "waiting for required CI" if batch.get("ci_pauses") else
+            "waiting for the next poll or maintainer review")
+        thread = batch.get("thread")
+        log("github_event_pending", batch=batch["id"], phase=phase,
+            age_seconds=max(0, int(time.time()) - since) if since is not None else None,
+            reason=reason, task=f"codex://threads/{thread}" if thread else None)
+
+
+def poll_status(repo):
+    root = pause_file().parent
+    socket = app_server_socket()
+    ready = socket.is_socket()
+    log("github_event_app_server", available=ready, socket=str(socket))
+    log("github_event_recovery",
+        guidance="Restore the App Server socket and resume polling if paused. Inspect pending task links and "
+                 "Coder script logs. Ambiguous starts reconcile against native task history on the next pass.")
+    schedule = root / "schedule.sqlite3"
+    if schedule.is_file():
+        with closing(read_ledger(schedule)) as db:
+            for credential, deadline in db.execute("SELECT credential, retry_at FROM cooldowns WHERE retry_at > ?",
+                                                   (time.time(),)):
+                log("github_event_cooldown", credential=credential.split(":", 1)[0], retry_at=deadline)
+    roots = (root, root / "live")
+    files = [(path, "/".join(path.relative_to(base).parts[:2]))
+             for base in roots for pattern in ("*/*/*/requests.sqlite3", "*/*/*/batches.sqlite3", "*/*/*/alerts.sqlite3")
+             for path in base.glob(pattern)]
+    legacy = root.parent / "phazerville-conflicts/requests.sqlite3"
+    if legacy.is_file():
+        files.append((legacy, PHAZERVILLE.lower()))
+    for path, owner_repo in sorted(files):
+        if repo and repo != owner_repo:
+            continue
+        try:
+            with closing(read_ledger(path)) as db:
+                log("github_event_ledger", repo=owner_repo, path=str(path))
+                if path.name == "requests.sqlite3":
+                    pending_requests(db, ready)
+                else:
+                    pending_batches(db, ready)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            log("github_event_ledger_unavailable", path=str(path), reason=type(exc).__name__)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Poll GitHub event subscriptions")
     mode = parser.add_mutually_exclusive_group()
@@ -1276,9 +1648,9 @@ def main():
     mode.add_argument("--keep-workflows-alive", action="store_true", help="maintain subscribed GitHub workflows")
     mode.add_argument("--pause", action="store_true", help="pause scheduled event handlers in this workspace")
     mode.add_argument("--resume", action="store_true", help="clear the workspace pause override")
-    mode.add_argument("--status", action="store_true", help="report the workspace pause override")
+    mode.add_argument("--status", action="store_true", help="inspect pause, socket, cooldowns, and pending ledger entries")
     parser.add_argument("--dry-run", action="store_true", help="show which workflows would be enabled")
-    parser.add_argument("--repo", help="GitHub repository for a replay or container preview")
+    parser.add_argument("--repo", help="GitHub repository for replay, container preview, or filtered status")
     parser.add_argument("--attempt", type=int, default=1, help="run attempt for the replay fixture (default: 1)")
     args = parser.parse_args()
     if args.dry_run and not args.keep_workflows_alive:
@@ -1292,18 +1664,21 @@ def main():
         elif args.resume:
             override.unlink(missing_ok=True)
         log("github_event_poll_override", paused=override.exists())
+        if args.status:
+            if args.repo and not valid_repo(args.repo):
+                parser.error("--status --repo requires OWNER/REPO")
+            poll_status(args.repo.lower() if args.repo else None)
         return
     if args.preview_container_builds:
         if not valid_repo(args.repo):
             parser.error("--preview-container-builds requires --repo OWNER/REPO")
-        run_container_subscription(GitHub(args.repo.lower(), github_token()), None, dry_run=True)
+        run_container_subscription(args.repo.lower(), None, dry_run=True)
         return
     if not (args.replay or args.dry_run):
         poller = "keep_workflows_alive" if args.keep_workflows_alive else "github_events"
         if polling_paused(poller):
             return
-    codex_home = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
-    socket = codex_home / "app-server-control/app-server-control.sock"
+    socket = app_server_socket()
     if args.replay:
         args.repo = args.repo or PHAZERVILLE
         if not valid_repo(args.repo):
@@ -1317,8 +1692,12 @@ def main():
         raise InvalidRequest("invalid encoded workspace subscriptions") from exc
     if args.keep_workflows_alive:
         keep_workflows_alive(subscriptions, args.dry_run)
-    elif subscriptions and socket.is_socket():
-        poll_subscriptions(subscriptions, socket, github_token())
+    elif any(events - {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT} for events in subscriptions.values()):
+        if socket.is_socket():
+            token = github_token() if any(MERGE_EVENT in events for events in subscriptions.values()) else None
+            poll_subscriptions(subscriptions, socket, token)
+        else:
+            log("app_server_unavailable", poller="github_events", socket=str(socket))
 
 
 if __name__ == "__main__":

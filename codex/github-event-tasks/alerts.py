@@ -11,16 +11,17 @@ import dependabot as dep
 from alert_graph import PNPM, advisory, affected, alerts, content, graph, improvements
 from alert_repair import ResolverUnavailable, candidate
 from poll import ALERT_EVENT as EVENT
-from poll import AppServer, GitHub, GitHubError, InvalidRequest, log, positive_id, unix_connect
+from poll import (
+    ALERT_OBSERVE, ALERT_PUBLISH, ALERT_READ, CONTENTS_WRITE, AppTransportError,
+    GitHubError, InvalidRequest, app_server, log, positive_id,
+)
 
-READ = {"metadata": "read", "contents": "read", "pull_requests": "read", "vulnerability_alerts": "read"}
-WRITE = {"metadata": "read", "contents": "write", "pull_requests": "write"}
 BRANCH = "deps/security-"
 ACTIVE = {"preparing", "publishing", "review"}
 
 
 def client(repo, permissions):
-    return GitHub(repo, dep.app_token(repo, permissions=permissions))
+    return dep.scoped_client(repo, permissions)
 
 
 def default_head(api, branch):
@@ -104,7 +105,7 @@ def discover(api, stacked):
 
 
 def preview(repo, stacked, resolve):
-    plan = discover(client(repo, READ), stacked)
+    plan = discover(client(repo, ALERT_READ), stacked)
     if plan and resolve:
         _, fixed = candidate(plan)
         log("alert_preview", repo=repo, batch=plan["id"], improved=fixed, remaining=residual(plan, fixed))
@@ -132,13 +133,23 @@ def prepare(api, batch, plan, worktree):
     batch.update(head=head, improved=fixed, phase="publishing")
 
 
-def check_identity(api, batch, pr):
+def check_identity(api, batch, pr, *, require_head=True):
     if (not positive_id(pr.get("number")) or pr["number"] != batch.get("pr", pr["number"])
-            or pr["head"]["ref"] != batch["branch"] or pr["head"]["sha"] != batch["head"]
+            or pr["head"]["ref"] != batch["branch"] or (require_head and pr["head"]["sha"] != batch["head"])
             or pr["base"]["ref"] != batch["target"]
             or any((pr[side].get("repo") or {}).get("id") != batch["repo_id"] for side in ("head", "base"))
             or f"<!-- alert-repair:{batch['id']} -->" not in (pr.get("body") or "")):
         raise InvalidRequest("repair PR identity or head changed, inspect before continuing")
+
+
+def observe_unmerged_closure(api, batch, pr, worktree):
+    if pr.get("state") != "closed" or pr.get("merged") is not False:
+        return False
+    check_identity(api, batch, pr, require_head=False)
+    batch.update(pr=pr["number"], phase="closed")
+    log("alert_repair_closed", repo=api.repo, pr=batch["pr"], checkout=str(worktree),
+        head_changed=pr["head"].get("sha") != batch["head"])
+    return True
 
 
 def publish(db, api, batch, worktree, stacked):
@@ -147,7 +158,14 @@ def publish(db, api, batch, worktree, stacked):
     if len(existing) > 1:
         raise InvalidRequest("multiple repair PRs require reconciliation")
     if existing:
-        pr = existing[0]
+        number = existing[0].get("number")
+        if not positive_id(number):
+            raise InvalidRequest("unexpected repair PR number during reconciliation")
+        pr = api.get_object(f"pulls/{number}")
+        if pr.get("number") != number:
+            raise InvalidRequest("unexpected repair PR detail during reconciliation")
+        if observe_unmerged_closure(api, batch, pr, worktree):
+            return
     elif batch.get("creating_pr"):
         raise InvalidRequest("unconfirmed PR creation, inspect GitHub before retrying")
     else:
@@ -157,7 +175,7 @@ def publish(db, api, batch, worktree, stacked):
             dep.notice(batch, "race", "Default branch, sources or alerts changed before publication. Review the local candidate.")
             log("alert_repair_superseded", repo=api.repo, batch=batch["id"])
             return
-        writer = client(api.repo, WRITE)
+        writer = client(api.repo, ALERT_PUBLISH)
         ref = "refs/heads/" + batch["branch"]
         remote = f"https://github.com/{api.repo}.git"
         actual = dep.git(worktree, "ls-remote", "--refs", remote, ref, token=writer.token).stdout.strip()
@@ -167,8 +185,11 @@ def publish(db, api, batch, worktree, stacked):
             raise InvalidRequest("security branch has unexpected commits")
         if default_head(api, batch["target"]) != batch["base"]:
             raise InvalidRequest("default branch moved after push, inspect security branch")
-        batch["creating_pr"] = True
-        dep.save(db, batch)
+
+        def mark_creating():
+            batch["creating_pr"] = True
+            dep.save(db, batch)
+
         body = (f"Compatible updates to `{batch['path']}` only. The lockfile no longer matches the vulnerable "
                 f"ranges of alerts {batch['improved']}.\n\nOther alerts requiring separate verification or repair "
                 f"{residual(batch, batch['improved'])}. Existing Dependabot PRs {sorted(batch['sources'])}.\n\n"
@@ -176,7 +197,8 @@ def publish(db, api, batch, worktree, stacked):
                 "The resolver disabled lifecycle scripts. GitHub alert closure is checked after merge.\n\n"
                 f"<!-- alert-repair:{batch['id']} -->")
         pr = writer.write("POST", "pulls", {"head": batch["branch"], "base": batch["target"],
-                          "title": "Update locked dependencies for security advisories", "body": body})
+                          "title": "Update locked dependencies for security advisories", "body": body},
+                          before_send=mark_creating)
     check_identity(api, batch, pr)
     batch.update(pr=pr["number"], phase="review")
     dep.notice(batch, "review", f"Review {dep.pr_link(api, batch['pr'])}. Check the lock-only diff and report "
@@ -210,13 +232,11 @@ def observe_ci(api, batch, event, branch, sha):
 
 def observe(api, batch, worktree):
     pr = api.get_object(f"pulls/{batch['pr']}")
+    if observe_unmerged_closure(api, batch, pr, worktree):
+        return
     check_identity(api, batch, pr)
     if pr["state"] == "open":
         observe_ci(api, batch, "pull_request", batch["branch"], batch["head"])
-        return
-    if pr.get("merged") is False:
-        batch["phase"] = "closed"
-        log("alert_repair_closed", repo=api.repo, pr=batch["pr"])
         return
     if not dep.merged_pr_identity(api, pr, batch["target"]):
         raise InvalidRequest("cannot verify merged security PR")
@@ -267,7 +287,7 @@ def service(repo, socket, state, stacked, stack_active):
     with closing(dep.ledger(state / "alerts.sqlite3")) as db:
         batches = [json.loads(row[0]) for row in db.execute("SELECT record FROM batches ORDER BY rowid DESC")]
         current = next((item for item in batches if item["phase"] in ACTIVE), None)
-        api = client(repo, {**READ, "actions": "read", "checks": "read"})
+        api = client(repo, ALERT_OBSERVE)
         plan = None
         if not current and not stack_active:
             try:
@@ -309,10 +329,9 @@ def service(repo, socket, state, stacked, stack_active):
                 batch.pop("blocked", None)
                 dep.save(db, batch)
                 unsent = any(entry["state"] != "sent" for entry in batch["notices"].values())
-                if not unsent and batch["phase"] != "complete":
+                if batch["phase"] == "closed" or (not unsent and batch["phase"] != "complete"):
                     continue
-                with unix_connect(str(socket), open_timeout=8) as ws:
-                    app = AppServer(ws)
+                with app_server(socket) as app:
                     if unsent:
                         dep.deliver_notice(db, app, api, batch, worktree)
                     elif batch.get("thread"):
@@ -324,11 +343,11 @@ def service(repo, socket, state, stacked, stack_active):
                         check_identity(api, batch, pr)
                         if pr.get("merge_commit_sha") != batch["merge_sha"]:
                             raise InvalidRequest("unexpected merge commit")
-                        writer = client(repo, {"metadata": "read", "contents": "write"})
+                        writer = client(repo, CONTENTS_WRITE)
                         batch["cleanup_done"] = dep.cleanup_task(
                             writer, app, batch["thread"], worktree, batch["target"], [pr],
                             staging=state / f"cleanup-{batch['id']}")
-            except (GitHubError, InvalidRequest) as exc:
+            except (GitHubError, InvalidRequest, AppTransportError) as exc:
                 if batch.get("blocked") != str(exc):
                     batch["blocked"] = str(exc)
                     log("alert_repair_blocked", repo=repo, batch=batch["id"], reason=str(exc))

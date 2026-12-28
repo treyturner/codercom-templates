@@ -21,6 +21,7 @@ class AvailabilityTests(unittest.TestCase):
             "branch": "dependabot/uv/wcmatch-13.0", "pr": 309, "since": 100, "notices": {},
         }
         self.api = Mock(repo=dep.LDP)
+        self.enterContext(patch.object(dep, "scoped_client", return_value=self.api))
         self.enabled = None
         self.states = {"ci.yml": "active", "codeql.yml": "active"}
         self.runs = {workflow: [] for workflow in self.states}
@@ -138,7 +139,7 @@ class AvailabilityTests(unittest.TestCase):
             dep.check_runs(api, batch, worktree, ("ci.yml", "codeql.yml"), event="pull_request",
                            branch=batch["branch"], sha=batch["head"], now=now)
 
-        with (patch.object(dep, "unix_connect"), patch.object(dep, "AppServer", return_value=app),
+        with (patch("poll.unix_connect"), patch("poll.AppServer", return_value=app),
               patch.object(dep, "advance", side_effect=advance),
               patch.object(dep, "deliver_notice") as deliver):
             dep.service_repo(self.api, None, state, 101)

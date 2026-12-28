@@ -26,7 +26,9 @@ class PullRequestGateTests(unittest.TestCase):
             "html_url": "https://github.com/test-owner/Fork/pull/123#issuecomment-1",
         }
         self.clean = {
-            "body": f"{pr_gate.CLEAN_REVIEW} Keep it up!\n\n**Reviewed commit:** `{self.args.head[:10]}`",
+            "body": "<!-- codex-review-receipt:v1 -->\n\n"
+                    "Codex Review: Didn't find any major issues. Nice work!\n\n"
+                    f"**Reviewed commit:** `{self.args.head[:10]}`\n\n<details> <summary>About Codex</summary>\n</details>",
             "user": {"login": pr_gate.REVIEWER}, "created_at": "2026-12-10T12:01:00Z",
         }
         self.comments = []
@@ -80,6 +82,8 @@ class PullRequestGateTests(unittest.TestCase):
         for review in [
             dict(self.clean, user={"login": "someone-else"}),
             dict(self.clean, body=self.clean["body"].replace("c" * 10, "e" * 10)),
+            dict(self.clean, body=self.clean["body"].replace("receipt:v1", "receipt:v2")),
+            dict(self.clean, body="Unexpected prefix\n" + self.clean["body"]),
             dict(self.clean, created_at="2026-12-10T11:59:00Z"),
         ]:
             self.comments[1:] = [review]
@@ -98,6 +102,10 @@ class PullRequestGateTests(unittest.TestCase):
         merge, = self.operations
         self.assertIn("merge_method=merge", merge)
         self.assertIn(f"sha={self.args.head}", merge)
+
+    def test_legacy_clean_receipt_still_passes(self):
+        legacy = dict(self.clean, body=self.clean["body"].split("\n\n", 1)[1])
+        self.assertTrue(pr_gate.codex_approved(self.args.head, self.request, [legacy], []))
 
     def test_missing_upstream_ancestry_blocks_review_and_merge(self):
         self.check_history.side_effect = pr_gate.Blocked("The PR head must retain both commits")

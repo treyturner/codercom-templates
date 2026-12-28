@@ -4,7 +4,7 @@ The [template](../github-event-tasks.tf) runs GitHub subscriptions through the w
 
 ## Configure a workspace
 
-1. Put the GitHub token in `~/.config/github-event-tasks/github-token` with mode `0600`. Merge conflict discovery needs **Actions: Read**. Workflow maintenance needs **Actions: Read/Write** and **Metadata: Read** on the eligible repositories. The merge handler fetches Git commits from public GitHub URLs.
+1. Configure the credentials for the subscriptions you use. Merge conflict discovery and workflow maintenance read `~/.config/github-event-tasks/github-token` with mode `0600`. Merge conflict discovery needs Actions read access and fetches Git commits from public GitHub URLs. Workflow maintenance needs Actions read and write access and Metadata read access. Container builds, dependency stacks, and security alerts use the GitHub App described below.
 2. Set **GitHub event subscriptions** (`github_event_subscriptions`) in the workspace. Enter one `owner/repo` per line, followed by one or more space-separated event names. For workflow maintenance on all repositories owned by the token's account, use `@me KeepWorkflowsAlive`.
 
    ```text
@@ -35,6 +35,10 @@ github-event-tasks --resume
 
 The pause override persists on the workspace home volume across restarts. Each scheduled handler logs `github_event_poll_disabled_override` with its name when it wakes up and skips a pass. A pass already underway can finish. After resuming, handlers run on their next scheduled wake or at workspace startup.
 
+The workers share a 240-second pass budget and give each repository up to 80 seconds inside it. Each schedule persists a rotating starting repository so a slow repository cannot always go first. Isolated lockfile resolution gets up to 60 seconds within that repository's budget. Rate-limit deadlines persist by credential and are shared across workers using that credential. Installation cooldowns survive token rotation.
+
+`github-event-tasks --status --repo OWNER/REPO` reads the workspace pause flag, App Server socket, cooldowns, and matching ledgers. Pending entries show their phase age when the ledger has a timestamp and an available reason. Restore the socket or wait for an indicated cooldown, resume polling if paused, then allow the next scheduled pass to reconcile. If a start remains ambiguous, inspect the native task and Coder script logs from the reported ledger. Keep the ledger and checkout so the next pass can recover any accepted thread or turn by identity.
+
 ## RepairUpstreamContainerBuild
 
 For repositories that package upstream releases in Docker, add this line to **GitHub event subscriptions** and enable **GitHub event tasks**.
@@ -43,7 +47,7 @@ For repositories that package upstream releases in Docker, add this line to **Gi
 treyturner/docker-xeRAbora RepairUpstreamContainerBuild
 ```
 
-The existing `~/.config/github-event-tasks/github-token` needs read access to Actions, Pull requests and Contents. Preview with the installed CLI after updating the template, or run `uv run --script codex/github-event-tasks/poll.py` with the same arguments from a checkout. A preview reads GitHub without creating a ledger, worktree or chat.
+Include each subscribed repository in the GitHub App installation. The discovery token has read access to Metadata, Actions, Pull requests and Contents. Verified branch cleanup uses a separate Contents write token. If the installation denies cleanup, the worker keeps the checkout and retries on a later pass. Preview with the installed CLI after updating the template, or run `uv run --script codex/github-event-tasks/poll.py` with the same arguments from a checkout. A preview reads GitHub without creating a ledger, worktree or chat.
 
 ```sh
 github-event-tasks --preview-container-builds --repo treyturner/docker-xeRAbora
@@ -51,9 +55,11 @@ github-event-tasks --preview-container-builds --repo treyturner/docker-xeRAbora
 
 The poller checks open, non-draft PRs from a branch in the subscribed repository targeting its default branch. The default convention is `automation/<project>-vX.Y.Z` or `automation/vX.Y.Z`. The only PR change must advance the root Dockerfile's `ARG UPSTREAM_REF` to that stable tag in place. Moving the argument between stages does not qualify. It checks the latest `pull_request` run of `pull-request.yml` for that PR and commit. The run, **Build and test** job and **Run ./.github/actions/build-test** step must all have failed on the current attempt. GitHub reports the composite action as one step, so this also covers failures inside its setup. A separate checkout failure, canceled run, unrelated job or successful rerun does not qualify. The scheduled updater may exit successfully after leaving the PR open.
 
-The handler starts one full-access Codex chat per repository, PR number and failed head. It checks out the exact commit under `~/dev`, links the failed job, and asks for a minimal local repair and validation on every configured platform. Review the diff in that chat before pushing it to the existing PR. A green push can let the repository's updater merge the release automatically. The poller persists request and chat IDs under `~/.local/state/github-event-tasks/OWNER/REPO/RepairUpstreamContainerBuild/`. It reconciles uncertain starts across restarts, even during GitHub outages. Starting a new turn requires fresh evidence of the failure. A draft PR can qualify again on the same commit when marked ready. The handler uses the existing cleanup checks after a verified merge and green trunk CI.
+The handler starts one full-access Codex chat per repository, PR number and failed head. It checks out the exact commit under `~/dev`, links the failed job, and asks for a minimal local repair and validation on every configured platform. Review the diff in that chat before pushing it to the existing PR. A green push can let the repository's updater merge the release automatically. The poller persists request and chat IDs under `~/.local/state/github-event-tasks/OWNER/REPO/RepairUpstreamContainerBuild/`. It reconciles uncertain starts across restarts before looking up GitHub credentials, so installation or discovery outages leave native reconciliation available. Starting a new turn requires fresh evidence of the failure. A draft PR can qualify again on the same commit when marked ready. The handler uses the existing cleanup checks after a verified merge and green trunk CI.
 
 If the App Server explicitly rejects a thread or turn start as overloaded (`-32001`), the poller logs `app_server_overloaded` and saves a retry deadline. The delay varies randomly between half and all of a 15-minute window. Consecutive rejections double the window up to one hour. On the first eligible poll after the deadline, the handler rechecks the PR and failed job and reuses any confirmed thread. A timeout or disconnect still requires confirmation of what the server accepted before the poller can proceed.
+
+All chat handlers cap each App Server WebSocket message at 4 MiB and each RPC reply wait at 20 seconds, within the pass budget. The limit accommodates ordinary full thread reads on workspace versions that lack paginated history. A reply above the cap records the method and limit in the pending diagnostic and leaves the ledger in its current phase. Inspect the native task and its recent turns before taking manual action.
 
 ### Other container repositories
 
@@ -84,9 +90,11 @@ The poller verifies both commits, recreates the merge in `~/dev/<repo>-conflict-
 
 New tasks run with Full Access inside the Coder workspace. The live task stops for input if it cannot validate the resolution. Otherwise it pushes a resolution branch to the subscribed fork, opens a PR with the checks it ran, and waits for applicable CI. It requests `@codex review`, addresses findings, and repeats CI and review for each updated head.
 
+Enabling merge or container repair authorizes a Full Access chat that can access the workspace's files and credentials. The poller's scoped App tokens constrain its own requests. Local-only instructions guide chat behavior.
+
 The workspace needs an authenticated `gh` user that can push, open PRs, request [Codex GitHub reviews](https://learn.chatgpt.com/docs/third-party/github), and merge in the subscribed fork. The poller's token file supplies the separate discovery credential. The fork and target branch must allow merge commits. Connect the fork to Codex review before enabling the workspace. GitHub's required checks, approvals, and merge rules still apply.
 
-The installed PR gate runs from the resolution worktree and verifies that the PR head contains both the original fork and upstream commits. It reuses the review request for a given head, waits for a Codex approval or clean review that identifies that commit, rechecks CI and the base, and asks GitHub to merge that exact head using a merge commit. A reaction alone leaves the task waiting for a commit-specific verdict. If the workspace stops during review, open the native task to resume the PR loop.
+The installed PR gate runs from the resolution worktree and verifies that the PR head contains both the original fork and upstream commits. It reuses the review request for a given head, waits for a Codex approval or clean review receipt that identifies that commit, rechecks CI and the base, and asks GitHub to merge that exact head using a merge commit. A newer finding blocks an earlier approval. If the workspace stops during review, open the native task to resume the PR loop.
 
 Keeping the upstream commit in the fork's history lets later scheduled runs recognize an already integrated tip. A later upstream update can use the integrated revision as its merge base. This also applies to resolutions that leave the fork's files unchanged.
 
@@ -126,13 +134,27 @@ treyturner/nurevolution.net StackDependabotUpdates
 lowerduckpond-net/lowerduckpond.net StackDependabotUpdates
 ```
 
-Use a dedicated GitHub App installed on the repositories you enroll. Grant repository **Contents: Read/Write**, **Pull requests: Read/Write**, **Actions: Read**, **Checks: Read**, and **Commit statuses: Read**. Use **Workflows: Read/Write** for Actions reference updates. Put its numeric App ID and PEM private key in the workspace at `~/.config/github-event-tasks/dependabot-app-id` and `~/.config/github-event-tasks/dependabot-app.pem` with mode `0600`. The poller requests a short-lived installation token for each opted-in repository. Keep the existing token for the other subscriptions and read-only previews.
+Use a dedicated GitHub App installed on the repositories you enroll. Put its numeric App ID and PEM private key in the workspace at `~/.config/github-event-tasks/dependabot-app-id` and `~/.config/github-event-tasks/dependabot-app.pem` with mode `0600`. Each minted token is scoped to a single enrolled repository and the operation's permission profile.
+
+| Operation | Requested permissions in addition to Metadata read |
+| --- | --- |
+| Stack preview | Contents and Pull requests read |
+| Stack discovery and CI | Contents, Pull requests, Actions, Checks, and Commit statuses read |
+| Stack or follow-up publication | Contents, Pull requests, and Workflows write |
+| Update an existing stack PR or mark a follow-up ready | Pull requests write |
+| Merge a checked stack or clean up a verified branch | Contents write |
+| Container discovery and preview | Contents, Pull requests, and Actions read |
+| Alert preview | Contents, Pull requests, and Dependabot alerts read |
+| Alert discovery and CI | Contents, Pull requests, Dependabot alerts, Actions, and Checks read |
+| Alert publication | Contents and Pull requests write |
+
+Workflow file pins and reviewed follow-up PRs can contain changes under `.github/workflows/`, so the stack publication token requests Workflows write. GitHub requires Contents write for the merge endpoint and Pull requests write to create a PR. [GitHub App permissions reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps), [pull request API](https://docs.github.com/en/rest/pulls/pulls)
 
 The poller snapshots verified Dependabot commits after the open set and base have been stable for ten minutes. It starts one native Codex task per batch. With one eligible PR, it works directly on that PR. With multiple eligible PRs, it opens an integration PR. It merges once the required workflows and reported checks are green for the PR head and the base and source heads still match. Routine version bumps in the supported manifests, lockfiles, and existing GitHub Actions references need only the repository's normal CI and merge rules. Broader edits stay local for review.
 
 The App Server task receives links and local excerpts for failed CI attempts and can commit a repair in its checkout. The poller retests routine repairs on the same PR. For a single PR, it can bring the checkout up to date with `main` and publishes only fast-forward updates of the Dependabot branch. If another actor changes the branch, the poller retires the checkout and leaves the original PR open. After merging, it watches workflows on the merge SHA, including Pages deployment for Astro and Verify plus the downstream deployment for nurevolution.net. Merge the nurevolution.net deploy run-name change before enrolling that repository. Its deploy run name provides the triggering Verify run ID, attempt, and source SHA.
 
-Disabled or unreadable workflows, missing exact-head runs, canceled runs and unavailable checks place the batch on an operational CI hold. The workspace logs an actionable `dependabot_ci_paused` notice once for an unchanged hold and reconciles it on subsequent polls. The poller retains the PR and task and defers new task turns until CI is available. Successful exact-head checks are still required to merge or complete the batch. Repository-wide Actions enablement is checked when the existing credential can read it. The GitHub App often lacks that administration permission, so missing runs and workflow states provide the fallback. Restore normal GitHub CI or approve/rerun the applicable checks without changing the dependency batch.
+Disabled or unreadable workflows, missing exact-head runs, canceled runs and unavailable checks place the batch on an operational CI hold. The workspace logs an actionable `dependabot_ci_paused` notice once for an unchanged hold and reconciles it on subsequent polls. The poller retains the PR and task and defers new task turns until CI is available. Successful exact-head checks are still required to merge or complete the batch. GitHub requires Administration read to inspect repository-wide Actions enablement. The worker uses workflow states and exact-head run evidence when that endpoint is unavailable. [GitHub Actions permissions](https://docs.github.com/en/rest/actions/permissions#get-github-actions-permissions-for-a-repository)
 
 For a post-merge failure, the task commits a repair on a local branch based on `main` and leaves the branch checked out. The poller publishes the repair as a ready-for-review PR, including repairs to GitHub configuration. Follow-up PRs are merged by a maintainer. Once a tracked follow-up is merged and both merges are confirmed on `main`, the poller monitors the follow-up merge's workflows. The batch releases when those checks pass, including any required deployment, or when an operator acknowledges the outcome after resolving it separately. A batch without a merged follow-up continues monitoring its original merge. The poller skips final notifications to archived tasks. Remove the subscription line and rebuild the workspace to stop new polling.
 
@@ -145,7 +167,7 @@ uv run --script codex/github-event-tasks/dependabot.py --dry-run
 
 ### Lower Duck Pond maintenance
 
-Add `lowerduckpond-net/lowerduckpond.net StackDependabotUpdates` to the workspace subscriptions and rebuild after the template ships. Install the existing GitHub App on the `lowerduckpond-net` organization with access to this repository. The handler uses its existing App ID and private key to mint a repository-only installation token with Contents, Pull requests and Workflows write access, and Actions, Checks, Commit statuses and Metadata read access. The dry run uses a read-only installation token from the same App.
+Add `lowerduckpond-net/lowerduckpond.net StackDependabotUpdates` to the workspace subscriptions and rebuild after the template ships. Install the existing GitHub App on the `lowerduckpond-net` organization with access to this repository. Lower Duck Pond uses the stack permission profiles above and retains its own CI and supported update policy.
 
 LDP requires its CI (Gate) and CodeQL (Analyze Python) workflows on the PR head and its merge on `main`, along with the repository's configured branch rules. Missing or failing checks block automatic merge. The handler never dispatches workflows or requires production infrastructure. Retired infrastructure, qualification and credential-cleanup workflows are outside the dependency gates.
 
@@ -175,6 +197,8 @@ Add the event to existing subscription lines, keeping any other events. Remove j
 
 Use the same GitHub App ID and PEM as the stacker. The App needs repository **Dependabot alerts read**, **Contents and Pull requests read/write**, and **Actions and Checks read**. Discovery uses a repository-scoped read token. Publication uses a separate short-lived token scoped to Contents and Pull requests. The handler leaves alert dismissal, PR approval and merge to maintainers.
 
+The Codex template CI job checks the 96 KiB budget and runs the three Terraform-rendered startup scripts with representative subscriptions in a disposable home. It exercises pause, unavailable socket or credentials, and the installed CLI status command. Testing the final script layout also catches packaging failures that worker unit tests cannot see.
+
 ### Preview before enrollment
 
 From the template repository root, run the following on the workspace. `--dry-run` reads current alerts, default-branch locks and competing PRs. Adding `--resolve` also contacts the package registry from a temporary directory and reports the candidate graph. Both modes leave GitHub, task state and checkouts untouched.
@@ -192,4 +216,4 @@ uv run --script codex/github-event-tasks/dependabot.py --dry-run --resolve
 - An offline Codex chat examines project checks and the proposed repair. The worker reports observed CI for the PR head and merged commit and sends failures to the same chat. Review the project's actual checks before merging. For NuRevolution check Verify and CodeQL. For supertest-examples inspect the Mocha tests and their external API requirements, since the repository has no Actions CI.
 - The worker rechecks the merged graph and GitHub's individual alert states independently. Only `fixed` confirms closure. Missing, open or dismissed alerts remain unconfirmed. Automated cleanup also requires a known trunk CI policy and its deployment evidence, including NuRevolution's downstream deploy. Repositories without that evidence retain the checkout and chat for review.
 
-Inspect `alert_discovery`, `alert_preview`, `alert_repair_published`, `alert_ci_observed` and `alert_merge_verification` in the script log. If `alert_repair_blocked` reports an ambiguous write, inspect the recorded `deps/security-<batch>` branch and all PR states. The poller reconciles existing PRs on later passes and refuses to repeat an unconfirmed creation. A closed repair stays suppressed for the same dependency and advisory snapshot.
+Inspect `alert_discovery`, `alert_preview`, `alert_repair_published`, `alert_ci_observed` and `alert_merge_verification` in the script log. If `alert_repair_blocked` reports an ambiguous write, inspect the recorded `deps/security-<batch>` branch and all PR states. The poller reconciles existing PRs on later passes and refuses to repeat an unconfirmed creation. A verified closure without merge releases the reservation for new stacks even if a maintainer changed the PR head. Inspect the preserved checkout at the path logged in `alert_repair_closed`. A closed repair stays suppressed for the same dependency and advisory snapshot.

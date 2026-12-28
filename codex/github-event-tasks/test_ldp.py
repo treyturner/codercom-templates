@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import dependabot as dep
+import poll
 
 
 BASE = "a" * 40
@@ -36,6 +37,7 @@ class PolicyTests(unittest.TestCase):
         api.write.return_value = {"merged": True}
         with (patch.object(dep, "git", return_value=Mock(stdout="")),
               patch.object(dep, "git_head", return_value=HEAD),
+              patch.object(dep, "scoped_client", return_value=api),
               patch.object(dep, "source_is_current", return_value=True)):
             dep.merge_checked_pr(api, batch, pr, Path("/fixture"), 100, False)
         api.write.assert_called_once_with("PUT", "pulls/309/merge", {"sha": HEAD, "merge_method": "merge"})
@@ -235,16 +237,20 @@ class InstallationTests(unittest.TestCase):
                 path = config / filename
                 path.write_text(content)
                 path.chmod(0o600)
-            with (patch.object(dep, "HOME", home), patch.object(dep.subprocess, "run",
-                  return_value=Mock(returncode=0, stdout=b"signature")), patch.object(dep, "GitHub") as github):
+            with (patch.object(poll.subprocess, "run", return_value=Mock(returncode=0, stdout=b"signature")),
+                  patch.object(poll, "GitHub") as github):
                 app = github.return_value
                 app.get_object.return_value = {"id": 204, "account": {"login": "lowerduckpond-net", "type": "Organization"}}
-                for preview, permissions in ((False, dep.LDP_APP_PERMISSIONS), (True, dep.LDP_PREVIEW_PERMISSIONS)):
+                for permissions in (poll.STACK_READ, poll.STACK_PUBLISH, poll.REPO_READ, poll.CONTENTS_WRITE):
                     app.write.return_value = {"token": "scoped-token", "permissions": permissions}
-                    self.assertEqual(dep.app_token(dep.LDP, preview=preview), "scoped-token")
+                    self.assertEqual(poll.app_token(dep.LDP, permissions, home=home), "scoped-token")
                     app.get_object.assert_called_with(f"repos/{dep.LDP}/installation")
                     app.write.assert_called_with("POST", "app/installations/204/access_tokens",
                                                  {"repositories": ["lowerduckpond.net"], "permissions": permissions})
+                app.write.return_value = {"token": "unexpected-token", "permissions": poll.STACK_PUBLISH}
+                app.get_object.return_value["account"]["login"] = "treyturner"
+                with self.assertRaisesRegex(dep.InvalidRequest, "worker profile"):
+                    poll.app_token(dep.NUREVOLUTION, poll.STACK_READ, home=home)
                 app.get_object.return_value["account"]["login"] = "other"
                 with self.assertRaises(dep.InvalidRequest):
-                    dep.app_token(dep.LDP)
+                    poll.app_token(dep.LDP, poll.STACK_READ, home=home)

@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 REVIEWER = "chatgpt-codex-connector[bot]"
 CLEAN_REVIEW = "Codex Review: Didn't find any major issues."
+REVIEW_RECEIPT = "<!-- codex-review-receipt:v1 -->\n\n"
 REVIEWED_COMMIT = re.compile(r"^\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`$", re.MULTILINE)
 SHA = re.compile(r"[0-9a-f]{40}")
 PR_FIELDS = (
@@ -78,7 +79,7 @@ def codex_approved(head, request, comments, reviews):
             findings.append(review["submitted_at"])
     for comment in comments:
         if (comment["user"]["login"] != REVIEWER or comment["created_at"] < requested_at
-                or not comment["body"].startswith(CLEAN_REVIEW)):
+                or not comment["body"].removeprefix(REVIEW_RECEIPT).startswith(CLEAN_REVIEW)):
             continue
         reviewed_commit = REVIEWED_COMMIT.search(comment["body"])
         if reviewed_commit and head.startswith(reviewed_commit[1]):
