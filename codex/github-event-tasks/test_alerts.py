@@ -154,7 +154,7 @@ class HandlerTests(unittest.TestCase):
             with (patch.dict(os.environ, GITHUB_EVENT_SUBSCRIPTIONS_B64=encoded),
                   patch("sys.argv", ["dependabot.py", "--dry-run", "--resolve"]),
                   patch.object(alerts, "preview") as preview, patch.object(dep, "service_alerts") as service,
-                  patch.object(dep, "github_token"), patch.object(dep, "fetch_sources", return_value=(7, BASE)),
+                  patch.object(dep, "scoped_client"), patch.object(dep, "fetch_sources", return_value=(7, BASE)),
                   patch.object(dep, "verified_sources", return_value=[])):
                 dep.main()
                 preview.assert_called_once_with(repo, bool(extra), True)
@@ -362,7 +362,7 @@ class HandlerTests(unittest.TestCase):
             batch.update(head=HEAD, improved=[1], phase="publishing")
 
         def scoped(repo, perms):
-            return writer if perms == alerts.WRITE else self.api
+            return writer if perms == poll.ALERT_PUBLISH else self.api
 
         with (patch.dict(os.environ, GITHUB_EVENT_SUBSCRIPTIONS_B64=encoded),
               patch("sys.argv", ["dependabot.py"]), patch.object(Path, "is_socket", return_value=True),

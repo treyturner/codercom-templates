@@ -11,16 +11,17 @@ import dependabot as dep
 from alert_graph import PNPM, advisory, affected, alerts, content, graph, improvements
 from alert_repair import ResolverUnavailable, candidate
 from poll import ALERT_EVENT as EVENT
-from poll import AppTransportError, GitHub, GitHubError, InvalidRequest, app_server, log, positive_id
+from poll import (
+    ALERT_OBSERVE, ALERT_PUBLISH, ALERT_READ, CONTENTS_WRITE, AppTransportError,
+    GitHubError, InvalidRequest, app_server, log, positive_id,
+)
 
-READ = {"metadata": "read", "contents": "read", "pull_requests": "read", "vulnerability_alerts": "read"}
-WRITE = {"metadata": "read", "contents": "write", "pull_requests": "write"}
 BRANCH = "deps/security-"
 ACTIVE = {"preparing", "publishing", "review"}
 
 
 def client(repo, permissions):
-    return GitHub(repo, dep.app_token(repo, permissions=permissions))
+    return dep.scoped_client(repo, permissions)
 
 
 def default_head(api, branch):
@@ -104,7 +105,7 @@ def discover(api, stacked):
 
 
 def preview(repo, stacked, resolve):
-    plan = discover(client(repo, READ), stacked)
+    plan = discover(client(repo, ALERT_READ), stacked)
     if plan and resolve:
         _, fixed = candidate(plan)
         log("alert_preview", repo=repo, batch=plan["id"], improved=fixed, remaining=residual(plan, fixed))
@@ -174,7 +175,7 @@ def publish(db, api, batch, worktree, stacked):
             dep.notice(batch, "race", "Default branch, sources or alerts changed before publication. Review the local candidate.")
             log("alert_repair_superseded", repo=api.repo, batch=batch["id"])
             return
-        writer = client(api.repo, WRITE)
+        writer = client(api.repo, ALERT_PUBLISH)
         ref = "refs/heads/" + batch["branch"]
         remote = f"https://github.com/{api.repo}.git"
         actual = dep.git(worktree, "ls-remote", "--refs", remote, ref, token=writer.token).stdout.strip()
@@ -286,7 +287,7 @@ def service(repo, socket, state, stacked, stack_active):
     with closing(dep.ledger(state / "alerts.sqlite3")) as db:
         batches = [json.loads(row[0]) for row in db.execute("SELECT record FROM batches ORDER BY rowid DESC")]
         current = next((item for item in batches if item["phase"] in ACTIVE), None)
-        api = client(repo, {**READ, "actions": "read", "checks": "read"})
+        api = client(repo, ALERT_OBSERVE)
         plan = None
         if not current and not stack_active:
             try:
@@ -342,7 +343,7 @@ def service(repo, socket, state, stacked, stack_active):
                         check_identity(api, batch, pr)
                         if pr.get("merge_commit_sha") != batch["merge_sha"]:
                             raise InvalidRequest("unexpected merge commit")
-                        writer = client(repo, {"metadata": "read", "contents": "write"})
+                        writer = client(repo, CONTENTS_WRITE)
                         batch["cleanup_done"] = dep.cleanup_task(
                             writer, app, batch["thread"], worktree, batch["target"], [pr],
                             staging=state / f"cleanup-{batch['id']}")

@@ -85,14 +85,14 @@ class UnixAppServerTests(unittest.TestCase):
         repo = "owner/project"
         state = self.root / ".local/state/github-event-tasks" / repo / poll.CONTAINER_EVENT
         self.padding = poll.APP_RESPONSE_LIMIT
-        with patch.object(poll, "HOME", self.root), patch.object(poll, "discover_containers", return_value=(None, [])):
-            api = Mock(repo=repo)
-            poll.run_container_subscription(api, self.socket)
+        with (patch.object(poll, "HOME", self.root), patch.object(poll, "installation_github"),
+              patch.object(poll, "discover_containers", return_value=(None, []))):
+            poll.run_container_subscription(repo, self.socket)
             with closing(poll.connect_task_db(state / "requests.sqlite3")) as db:
                 db.execute("INSERT INTO requests (key, phase, thread_id, turn_id) VALUES (?, ?, ?, ?)",
                            ("fixture", "running", THREAD, "turn-1"))
                 db.commit()
-            poll.run_container_subscription(api, self.socket)
+            poll.run_container_subscription(repo, self.socket)
             with closing(poll.connect_task_db(state / "requests.sqlite3")) as db:
                 self.assertEqual(db.execute("SELECT phase FROM requests").fetchone()[0], "running")
                 self.assertIn("thread/read exceeded the 4 MiB", db.execute("SELECT reason FROM pending_reasons").fetchone()[0])

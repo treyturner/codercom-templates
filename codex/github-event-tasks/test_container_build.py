@@ -1,13 +1,16 @@
+import io
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import poll
-from poll import AppServer as RealAppServer
+from poll import AppServer as RealAppServer, installation_github as real_installation_github
 
 
 REPO = "treyturner/docker-xerabora"
@@ -36,6 +39,7 @@ class ContainerBuildTests(unittest.TestCase):
                     "steps": [{"name": "Run ./.github/actions/build-test", "conclusion": "failure"}]}
         self.api = Mock(repo=REPO, token="test", collection=Mock(side_effect=self.collection))
         self.api.get_object.side_effect = lambda path="": self.pr if path else self.repo
+        self.client = self.enterContext(patch.object(poll, "installation_github", return_value=self.api))
         self.app = Mock()
         self.server = self.enterContext(patch.object(poll, "AppServer", return_value=self.app))
         self.connect = self.enterContext(patch.object(poll, "unix_connect"))
@@ -109,13 +113,14 @@ class ContainerBuildTests(unittest.TestCase):
         self.assertEqual(len(self.candidates()), 1)
 
     def test_preview_and_restart_after_lost_turn_response(self):
-        with patch.object(poll, "GitHub", return_value=self.api), patch.object(poll, "github_token"), \
+        with patch.object(poll, "installation_github", return_value=self.api) as client, \
                 patch("sys.argv", ["github-event-tasks", "--preview-container-builds", "--repo", REPO]):
             poll.main()
+        client.assert_called_once_with(REPO, poll.CONTAINER_READ)
         self.assertFalse((self.home / ".local/state").exists())
         self.app.call.assert_not_called()
         self.app.call.side_effect = [{"thread": {"id": THREAD}}, TimeoutError()]
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         prompt = self.app.call.call_args.args[1]["input"][0]["text"]
         self.assertIn("actions/runs/51964500392/job/160665029678", prompt)
         self.assertIn(HEAD, prompt)
@@ -124,26 +129,43 @@ class ContainerBuildTests(unittest.TestCase):
             {"type": "userMessage", "content": [{"text": prompt}]}]}
         self.app.call.side_effect = [{"thread": {"turns": [turn]}}]
         self.run_info["run_attempt"] = self.job["run_attempt"] = 2
-        poll.run_container_subscription(self.api, None)
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
+        poll.run_container_subscription(REPO, None)
         self.assertEqual([call.args[0] for call in self.app.call.call_args_list],
                          ["thread/start", "turn/start", "thread/read"])
 
     def test_changed_head_prevents_dispatch(self):
         self.api.get_object.side_effect = [self.repo, dict(self.pr, head=dict(self.pr["head"], sha="f" * 40))]
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         self.app.call.assert_not_called()
+
+    def test_denied_cleanup_uses_no_workspace_credential_or_local_cleanup(self):
+        merged = dict(self.pr, state="closed", merged=True, merge_commit_sha="f" * 40)
+        self.api.get_object.side_effect = None
+        self.api.get_object.return_value = merged
+        request = {"key": "fixture", "number": 10, "branch": self.pr["head"]["ref"],
+                   "phase": "completed", "thread_id": THREAD}
+        denial = poll.GitHubError("GitHub API HTTP 403", status=403)
+        with (patch.object(poll, "installation_github", side_effect=denial) as credential,
+              patch.object(poll, "workspace_github") as workspace, patch.object(poll, "cleanup_task") as cleanup,
+              patch.object(poll, "trunk_ci_green", return_value=True), patch.object(poll, "transition") as transition):
+            with self.assertRaisesRegex(poll.GitHubError, "403"):
+                poll.process_container(None, self.api, self.source, self.home, request, None)
+        credential.assert_called_once_with(REPO, poll.CONTENTS_WRITE)
+        workspace.assert_not_called()
+        cleanup.assert_not_called()
+        transition.assert_not_called()
 
     def test_draft_before_dispatch_can_become_ready_on_the_same_head(self):
         draft = dict(self.pr, draft=True)
         with patch.object(self.api, "get_object", side_effect=[self.repo, self.pr, draft]):
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         with patch.dict(self.pr, draft=True):
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "queued"})
         self.app.call.assert_not_called()
         self.app.call.side_effect = [{"thread": {"id": THREAD}}, {"turn": {"id": "t"}}, {}]
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "running"})
 
     def test_disconnect_does_not_strand_next_request(self):
@@ -156,7 +178,7 @@ class ContainerBuildTests(unittest.TestCase):
                 patch.object(poll, "release_bump", return_value=True), \
                 patch.object(poll, "container_failure", return_value=(51964500392, 1, 160665029678)):
             self.server.side_effect = [self.app, ConnectionRefusedError()]
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
             self.assertEqual(self.phases(), {10: "creating_thread", 11: "queued"})
             self.assertEqual(self.connect.call_count, 2)
             self.assertEqual(self.app.call.call_count, 1)
@@ -165,7 +187,7 @@ class ContainerBuildTests(unittest.TestCase):
             self.app.call.side_effect = [
                 {"data": [THREAD]}, {"turn": {"id": "first"}}, {},
                 {"thread": {"id": "b" * 8 + THREAD[8:]}}, {"turn": {"id": "second"}}, {}]
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "running", 11: "running"})
         starts = [call for call in self.app.call.call_args_list if call.args[0] == "thread/start"]
         self.assertEqual(len(starts), 2)
@@ -180,7 +202,7 @@ class ContainerBuildTests(unittest.TestCase):
         ws.recv.side_effect = map(json.dumps, replies)
         self.server.return_value = RealAppServer(ws)
         with patch.object(poll, "log") as log:
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertNotIn("sensitive detail", str(log.call_args_list))
         self.server.return_value = self.app
         return json.loads(ws.send.call_args.args[0])["method"]
@@ -189,20 +211,20 @@ class ContainerBuildTests(unittest.TestCase):
         with patch.object(poll.time, "time", return_value=10000) as clock:
             self.assertEqual(self.rejected_start(), "thread/start")
             self.assertEqual(self.phases(), {10: "queued"})
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
             self.assertEqual(self.connect.call_count, 1)
             clock.return_value += 900
             self.assertEqual(self.rejected_start(), "thread/start")
             clock.return_value += 899
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
             self.assertEqual(self.connect.call_count, 2)
             clock.return_value += 901
             with patch.dict(self.run_info, conclusion="success"):
-                poll.run_container_subscription(self.api, None)
+                poll.run_container_subscription(REPO, None)
             self.assertEqual(self.connect.call_count, 2)
             self.run_info["run_attempt"] = self.job["run_attempt"] = 2
             self.app.call.side_effect = [{"thread": {"id": THREAD}}, {"turn": {"id": "t"}}, {}]
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "running"})
         self.assertIn("attempt 2", self.app.call.call_args_list[1].args[1]["input"][0]["text"])
         self.app.find_thread.assert_not_called()
@@ -211,13 +233,13 @@ class ContainerBuildTests(unittest.TestCase):
         with patch.object(poll.time, "time", return_value=10000) as clock:
             self.assertEqual(self.rejected_start(turn=True), "turn/start")
             self.assertEqual(self.phases(), {10: "thread_ready"})
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
             clock.return_value += 900
             with patch.dict(self.pr, draft=True):
-                poll.run_container_subscription(self.api, None)
+                poll.run_container_subscription(REPO, None)
             self.assertEqual(self.connect.call_count, 1)
             self.app.call.side_effect = [{"data": []}, {}, {"turn": {"id": "t"}}, {}]
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "running"})
         self.assertEqual([call.args[0] for call in self.app.call.call_args_list],
                          ["thread/loaded/list", "thread/resume", "turn/start", "thread/name/set"])
@@ -226,14 +248,14 @@ class ContainerBuildTests(unittest.TestCase):
     def test_unconfirmed_rpc_error_still_requires_reconciliation(self):
         self.rejected_start(code=-32000)
         self.app.find_thread.return_value = None
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "creating_thread"})
         self.app.find_thread.assert_called_once()
         self.app.call.assert_not_called()
 
     def test_partial_discovery_cannot_dispatch_a_queued_request(self):
         with patch.object(self.api, "get_object", side_effect=[self.repo, dict(self.pr, draft=True)]):
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "queued"})
 
         def partial_page():
@@ -242,34 +264,76 @@ class ContainerBuildTests(unittest.TestCase):
 
         self.api.collection.side_effect = lambda path, key=None: (
             partial_page() if path.startswith("pulls?") else self.collection(path, key))
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "queued"})
         self.connect.assert_not_called()
 
     def test_github_outage_reconciles_native_state_without_authorizing_a_turn(self):
         self.app.call.side_effect = TimeoutError()
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         self.app.find_thread.return_value = THREAD
         unavailable = poll.GitHubError("GitHub API HTTP 503", status=503)
         with patch.object(self.api, "get_object", side_effect=unavailable):
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "thread_ready"})
         self.assertEqual(self.app.call.call_count, 1)
         with patch.dict(self.pr, draft=True):
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "thread_ready"})
         self.app.call.side_effect = [{"data": [THREAD]}, TimeoutError()]
-        poll.run_container_subscription(self.api, None)
+        poll.run_container_subscription(REPO, None)
         prompt = self.app.call.call_args.args[1]["input"][0]["text"]
         turn = {"id": "t", "status": "inProgress", "items": [
             {"type": "userMessage", "content": [{"text": prompt}]}]}
         self.app.call.side_effect = None
         self.app.call.return_value = {"thread": {"turns": [turn]}}
         with patch.object(self.api, "collection", side_effect=unavailable):
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
             self.assertEqual(self.phases(), {10: "running"})
             turn["status"] = "completed"
-            poll.run_container_subscription(self.api, None)
+            poll.run_container_subscription(REPO, None)
         self.assertEqual(self.phases(), {10: "completed"})
         self.assertEqual([call.args[0] for call in self.app.call.call_args_list],
                          ["thread/start", "thread/loaded/list", "turn/start", "thread/read", "thread/read"])
+
+    def use_installation_credentials(self):
+        config = self.home / ".config/github-event-tasks"
+        config.mkdir(parents=True)
+        for name, content in (("dependabot-app-id", "123"), ("dependabot-app.pem", "test fixture")):
+            path = config / name
+            path.write_text(content)
+            path.chmod(0o600)
+        self.client.side_effect = real_installation_github
+
+    def test_installation_lookup_outage_still_reconciles_accepted_turn(self):
+        self.app.call.side_effect = [{"thread": {"id": THREAD}}, TimeoutError()]
+        poll.run_container_subscription(REPO, None)
+        self.assertEqual(self.phases(), {10: "starting_turn"})
+        prompt = self.app.call.call_args.args[1]["input"][0]["text"]
+        turn = {"id": "accepted", "status": "completed", "items": [
+            {"type": "userMessage", "content": [{"text": prompt}]}]}
+        self.app.call.side_effect = None
+        self.app.call.return_value = {"thread": {"turns": [turn]}}
+        self.use_installation_credentials()
+        with (patch.object(poll.subprocess, "run", return_value=Mock(returncode=0, stdout=b"signature")),
+              patch.object(poll, "build_opener") as opener, patch.object(poll, "log") as log):
+            opener.return_value.open.side_effect = HTTPError("", 503, "", {}, io.BytesIO())
+            poll.poll_subscriptions({REPO: {poll.CONTAINER_EVENT}}, None, None)
+        self.assertEqual(self.phases(), {10: "completed"})
+        self.assertEqual([call.args[0] for call in self.app.call.call_args_list],
+                         ["thread/start", "turn/start", "thread/read"])
+        self.assertTrue(opener.return_value.open.call_args.args[0].full_url.endswith(f"/repos/{REPO}/installation"))
+        log.assert_any_call("github_discovery_failed", repo=REPO, reason="GitHub API HTTP 503")
+
+    def test_signing_timeout_does_not_stop_later_subscriptions(self):
+        self.use_installation_credentials()
+        merge_handler = Mock()
+        subscriptions = {REPO: {poll.CONTAINER_EVENT}, "z/next": {poll.MERGE_EVENT}}
+        with (patch.dict(poll.HANDLERS, {poll.MERGE_EVENT: merge_handler}),
+              patch.object(poll.subprocess, "run", side_effect=subprocess.TimeoutExpired("openssl", 15)),
+              patch.object(poll, "log") as log):
+            poll.poll_subscriptions(subscriptions, None, "fixture")
+        merge_handler.assert_called_once()
+        self.assertEqual(merge_handler.call_args.args[0].repo, "z/next")
+        log.assert_any_call("subscription_failed", repo=REPO, event_type=poll.CONTAINER_EVENT,
+                            reason="GitHub App JWT signing timed out")

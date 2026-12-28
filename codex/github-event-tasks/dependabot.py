@@ -11,7 +11,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import subprocess
 import time
 import tomllib
@@ -20,11 +19,12 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from poll import (
-    APP_OVERLOADED, DEPENDABOT_EVENT, AppTransportError, GitHub, GitHubError, HOME, InvalidRequest,
-    MODEL, POLL_ERRORS, RpcError, SHA, THREAD_ID, app_server, app_server_socket, cleanup_task,
-    error_reason, github_token, live_turn, log, merged_pr_identity, operation_timeout, overload_backoff,
-    parse_subscriptions, polling_paused, positive_id, register_credential, repository_budget,
-    rotated_repositories, scheduled_pass, thread_history, turn_matching_prompt,
+    APP_OVERLOADED, CONTENTS_WRITE, DEPENDABOT_EVENT, PR_WRITE, REPO_READ, STACK_PUBLISH, STACK_READ,
+    AppTransportError, GitHub, GitHubError, HOME, InvalidRequest, MODEL, POLL_ERRORS, RpcError, SHA,
+    THREAD_ID, app_server, app_server_socket, app_token, cleanup_task, error_reason, hardened_git,
+    live_turn, log, merged_pr_identity, operation_timeout, overload_backoff, parse_subscriptions,
+    polling_paused, positive_id, repository_budget, rotated_repositories, scheduled_pass,
+    thread_history, turn_matching_prompt,
 )
 
 BOT = "dependabot[bot]"
@@ -45,11 +45,6 @@ WORKFLOWS = {
     "treyturner/nurevolution.net": (("verify.yml", "codeql.yml"), ("verify.yml", "codeql.yml")),
     LDP: (("ci.yml", "codeql.yml"), ("ci.yml", "codeql.yml")),
 }
-LDP_APP_PERMISSIONS = {
-    "actions": "read", "checks": "read", "contents": "write", "metadata": "read",
-    "pull_requests": "write", "statuses": "read", "workflows": "write",
-}
-LDP_PREVIEW_PERMISSIONS = {"contents": "read", "metadata": "read", "pull_requests": "read"}
 LDP_WORKSPACE_MANIFESTS = {"pyproject.toml"} | {
     f"{member}/pyproject.toml" for member in (
         "packages/static-contracts", "packages/static-domain", "packages/static-host-agent",
@@ -106,58 +101,8 @@ def query(path, **parameters):
     return f"{path}?{urlencode(parameters)}"
 
 
-def private_file(path):
-    if not path.is_file() or stat.S_IMODE(path.stat().st_mode) != 0o600:
-        raise InvalidRequest(f"{path.name} must be a private 0600 file")
-    return path
-
-
-def app_token(repo, *, preview=False, permissions=None):
-    config = HOME / ".config/github-event-tasks"
-    try:
-        app_id = private_file(config / "dependabot-app-id").read_text().strip()
-        key = private_file(config / "dependabot-app.pem")
-    except (OSError, ValueError) as exc:
-        raise InvalidRequest("cannot read the Dependabot GitHub App credentials") from exc
-    if not re.fullmatch(r"[1-9][0-9]{0,19}", app_id):
-        raise InvalidRequest("invalid Dependabot GitHub App ID")
-
-    def encoded(value):
-        return base64.urlsafe_b64encode(value).rstrip(b"=")
-
-    now = int(time.time())
-    claims = json.dumps({"iat": now - 60, "exp": now + 480, "iss": app_id}).encode()
-    message = encoded(b'{"alg":"RS256","typ":"JWT"}') + b"." + encoded(claims)
-    result = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(key)], input=message, capture_output=True,
-        timeout=operation_timeout(15),
-    )
-    if result.returncode or not result.stdout:
-        raise InvalidRequest("cannot sign a GitHub App JWT")
-    jwt = (message + b"." + encoded(result.stdout)).decode("ascii")
-    register_credential(jwt, f"app:{app_id}")
-    app = GitHub(None, jwt)
-    installation = app.get_object(f"repos/{repo}/installation")
-    installation_id = installation.get("id")
-    owner, name = repo.split("/")
-    if (not positive_id(installation_id)
-            or ((installation.get("account") or {}).get("login") or "").lower() != owner):
-        raise InvalidRequest("GitHub App installation does not match the subscribed owner")
-    payload = {"repositories": [name]}
-    if permissions is not None:
-        payload["permissions"] = permissions
-    elif repo == LDP:
-        payload["permissions"] = LDP_PREVIEW_PERMISSIONS if preview else LDP_APP_PERMISSIONS
-    identity = f"installation:{app_id}:{installation_id}"
-    register_credential(jwt, identity)
-    response = app.write("POST", f"app/installations/{installation_id}/access_tokens", payload)
-    if "permissions" in payload and response.get("permissions") != payload["permissions"]:
-        raise InvalidRequest("installation token permissions do not match the maintenance policy")
-    token = response.get("token")
-    if not isinstance(token, str) or not token or "\n" in token:
-        raise InvalidRequest("GitHub App did not return an installation token")
-    register_credential(token, identity)
-    return token
+def scoped_client(repo, permissions):
+    return GitHub(repo, app_token(repo, permissions, home=HOME))
 
 
 def fetch_sources(api):
@@ -208,19 +153,8 @@ def verified_sources(api, repo_id):
 
 
 def git(worktree, *args, token=None, check=True):
-    env = {"HOME": str(HOME), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
-    options = ["-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false", "-c", "maintenance.auto=false",
-               "-c", "user.name=Dependency batch", "-c", "user.email=dependabot-batch@users.noreply.github.com",
-               "-c", "credential.helper=", "-c", "http.followRedirects=false"]
-    if token:
-        env["DEPENDABOT_INSTALLATION_TOKEN"] = token
-        helper = '!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$DEPENDABOT_INSTALLATION_TOKEN"; fi; }; f'
-        options.extend(["-c", f"credential.helper={helper}"])
-    return subprocess.run(
-        ["git", *options, "-C", str(worktree), *args], env=env, check=check,
-        capture_output=True, text=True, errors="replace", timeout=operation_timeout(60),
-    )
+    return hardened_git(worktree, *args, home=HOME, timeout=60, token=token, check=check,
+                        identity=("Dependency batch", "dependabot-batch@users.noreply.github.com"))
 
 
 def git_head(worktree):
@@ -607,11 +541,12 @@ def publish_stack(db, api, batch, worktree, now):
         save(db, batch)
         return
     remote = f"https://github.com/{api.repo}.git"
-    git(worktree, "push", remote, f"{head}:refs/heads/{batch['branch']}", token=api.token)
+    writer = scoped_client(api.repo, STACK_PUBLISH)
+    git(worktree, "push", remote, f"{head}:refs/heads/{batch['branch']}", token=writer.token)
     pr = find_pr(api, batch)
     if pr is None:
         lines = "\n".join(f"- {pr_link(api, source['number'])} at `{source['sha']}`" for source in batch["sources"])
-        pr = api.write("POST", "pulls", {
+        pr = writer.write("POST", "pulls", {
             "title": "Batch Dependabot updates",
             "body": f"Combined dependency updates targeting `main`.\n\n{lines}\n\n<!-- dependabot-batch:{batch['id']} -->",
             "head": batch["branch"], "base": "main", "draft": False,
@@ -867,7 +802,8 @@ def mark_ready_for_review(api, pr):
     node_id = pr.get("node_id")
     if not isinstance(node_id, str) or not node_id:
         raise InvalidRequest("GitHub did not return a node ID for the draft follow-up")
-    response = GitHub(None, api.token).write("POST", "graphql", {
+    writer = scoped_client(api.repo, PR_WRITE)
+    response = GitHub(None, writer.token).write("POST", "graphql", {
         "query": """mutation($id: ID!) {
             markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } }
         }""",
@@ -890,8 +826,9 @@ def review_followup(api, batch, worktree):
         if head is None:
             return
         remote = f"https://github.com/{api.repo}.git"
-        git(worktree, "push", remote, f"{head}:refs/heads/{branch}", token=api.token)
-        pr = api.write("POST", "pulls", {
+        writer = scoped_client(api.repo, STACK_PUBLISH)
+        git(worktree, "push", remote, f"{head}:refs/heads/{branch}", token=writer.token)
+        pr = writer.write("POST", "pulls", {
             "title": "Repair post-merge dependency batch failure",
             "body": (f"Follow-up for {pr_link(api, batch['pr'])} at `{batch['merge_sha']}`. "
                      f"Review the proposed repair and its checks.\n\n<!-- dependabot-batch:{batch['id']} -->"),
@@ -973,8 +910,9 @@ def advance_direct(db, api, batch, worktree, now, task_busy):
         save(db, batch)
         ref = f"refs/heads/{batch['branch']}"
         # The ancestry check above makes this a fast-forward. The lease also guards against a concurrent rebase.
+        writer = scoped_client(api.repo, STACK_PUBLISH)
         git(worktree, "push", f"--force-with-lease={ref}:{remote_head}", f"https://github.com/{api.repo}.git",
-            f"{head}:{ref}", token=api.token)
+            f"{head}:{ref}", token=writer.token)
         return
     if batch["phase"] == "staging":
         batch.update(phase="checks", since=now)
@@ -1011,7 +949,7 @@ def advance(db, api, batch, worktree, now, *, task_busy=False):
             return
     if not source_is_current(api, batch):
         if pr is not None:
-            api.write("PATCH", f"pulls/{pr['number']}", {"state": "closed"})
+            scoped_client(api.repo, PR_WRITE).write("PATCH", f"pulls/{pr['number']}", {"state": "closed"})
         batch["phase"] = "superseded"
         notice(batch, "superseded", "Main or a source PR changed before merge. This batch was superseded.")
         return
@@ -1073,7 +1011,8 @@ def merge_checked_pr(api, batch, pr, worktree, now, task_busy):
         return
     if pr.get("mergeable") is True and source_is_current(api, batch):
         try:
-            result = api.write("PUT", f"pulls/{batch['pr']}/merge", {"sha": batch["head"], "merge_method": "merge"})
+            writer = scoped_client(api.repo, CONTENTS_WRITE)
+            result = writer.write("PUT", f"pulls/{batch['pr']}/merge", {"sha": batch["head"], "merge_method": "merge"})
         except GitHubError as exc:
             if exc.status not in {403, 405, 409, 422} or exc.retry_at is not None:
                 raise
@@ -1243,7 +1182,7 @@ def cleanup_batch(db, api, app, batch, worktree, state, now):
             if pr.get("merge_commit_sha") != snapshot.get("followup_merge_sha"):
                 return
             prs[pr["number"]] = pr
-    if cleanup_task(api, app, batch["thread"], worktree, "main", list(prs.values()),
+    if cleanup_task(scoped_client(api.repo, CONTENTS_WRITE), app, batch["thread"], worktree, "main", list(prs.values()),
                     staging=state / f"cleanup-{batch['id']}"):
         batch["cleanup_done"] = True
         save(db, batch)
@@ -1383,12 +1322,12 @@ def main():
                         if security:
                             alerts.preview(repo, stacked, args.resolve)
                         if stacked:
-                            api = GitHub(repo, app_token(repo, preview=True) if repo == LDP else github_token())
+                            api = scoped_client(repo, REPO_READ)
                             repo_id, base = fetch_sources(api)
                             log("dependabot_preview", repo=repo, base=base, sources=verified_sources(api, repo_id))
                         continue
                     if stacked:
-                        service_repo(GitHub(repo, app_token(repo)), socket, state, int(time.time()),
+                        service_repo(scoped_client(repo, STACK_READ), socket, state, int(time.time()),
                                      coordinate_alerts=security)
                     if security:
                         service_alerts(repo, socket, state, stacked)

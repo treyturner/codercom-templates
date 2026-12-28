@@ -25,6 +25,7 @@ class BatchTests(unittest.TestCase):
         self.db_path = self.cwd / "ledger.sqlite3"
         self.db = self.enterContext(closing(dep.ledger(self.db_path)))
         self.api = Mock(repo="treyturner/treyturner.info-astro", token="fixture-app-token")
+        self.scoped_client = self.enterContext(patch.object(dep, "scoped_client", return_value=self.api))
         self.api.collection.side_effect = lambda *args: iter([])
         self.batch = {
             "id": "fixture", "branch": "deps/batch-fixture", "base": BASE, "sources": [SOURCE],
@@ -193,7 +194,9 @@ class BatchTests(unittest.TestCase):
     def test_publishes_app_owned_stack_once_for_an_unchanged_head(self):
         del self.batch["head"], self.batch["pr"]
         self.batch["phase"] = "staging"
-        self.api.write.return_value = self.pr
+        writer = Mock(token="publication-fixture-token")
+        writer.write.return_value = self.pr
+        self.scoped_client.return_value = writer
         with (patch.object(dep, "git_head", return_value=HEAD),
               patch.object(dep, "ancestor", return_value=True),
               patch.object(dep, "routine_diff", return_value=True),
@@ -201,12 +204,14 @@ class BatchTests(unittest.TestCase):
             dep.publish_stack(self.db, self.api, self.batch, self.cwd, 200)
             dep.publish_stack(self.db, self.api, self.batch, self.cwd, 201)
         git.assert_called_once_with(self.cwd, "push", f"https://github.com/{self.api.repo}.git",
-                                    f"{HEAD}:refs/heads/{self.batch['branch']}", token=self.api.token)
-        method, path, payload = self.api.write.call_args.args
+                                    f"{HEAD}:refs/heads/{self.batch['branch']}", token=writer.token)
+        self.scoped_client.assert_called_once_with(self.api.repo, dep.STACK_PUBLISH)
+        self.api.write.assert_not_called()
+        method, path, payload = writer.write.call_args.args
         self.assertEqual((method, path), ("POST", "pulls"))
         self.assertIn(f"/pull/{SOURCE['number']}", payload["body"])
         self.assertEqual(self.batch["phase"], "checks")
-        self.assertEqual(self.api.write.call_count, 1)
+        self.assertEqual(writer.write.call_count, 1)
 
     def test_ambiguous_task_creation_and_turn_are_reconciled(self):
         self.batch["notices"] = {}

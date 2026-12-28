@@ -21,6 +21,7 @@ class AvailabilityTests(unittest.TestCase):
             "branch": "dependabot/uv/wcmatch-13.0", "pr": 309, "since": 100, "notices": {},
         }
         self.api = Mock(repo=dep.LDP)
+        self.enterContext(patch.object(dep, "scoped_client", return_value=self.api))
         self.enabled = None
         self.states = {"ci.yml": "active", "codeql.yml": "active"}
         self.runs = {workflow: [] for workflow in self.states}

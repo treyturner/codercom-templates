@@ -60,6 +60,15 @@ PASS_SECONDS = 240
 REPO_SECONDS = 80
 APP_RESPONSE_LIMIT = 4 * 1024 * 1024
 APP_OVERLOADED = -32001
+REPO_READ = {"metadata": "read", "contents": "read", "pull_requests": "read"}
+CONTAINER_READ = {**REPO_READ, "actions": "read"}
+STACK_READ = {**CONTAINER_READ, "checks": "read", "statuses": "read"}
+ALERT_READ = {**REPO_READ, "vulnerability_alerts": "read"}
+ALERT_OBSERVE = {**ALERT_READ, "actions": "read", "checks": "read"}
+PR_WRITE = {"metadata": "read", "pull_requests": "write"}
+ALERT_PUBLISH = {**PR_WRITE, "contents": "write"}
+STACK_PUBLISH = {**ALERT_PUBLISH, "workflows": "write"}
+CONTENTS_WRITE = {"metadata": "read", "contents": "write"}
 _deadline = ContextVar("poll_deadline", default=math.inf)
 _schedule = ContextVar("poll_schedule", default=None)
 
@@ -423,6 +432,65 @@ class GitHub:
             page += 1
 
 
+def private_file(path):
+    if not path.is_file() or stat.S_IMODE(path.stat().st_mode) != 0o600:
+        raise InvalidRequest(f"{path.name} must be a private 0600 file")
+    return path
+
+
+def app_token(repo, permissions, *, home=None):
+    if not valid_repo(repo) or not permissions:
+        raise InvalidRequest("installation tokens require one repository and explicit permissions")
+    config = (HOME if home is None else home) / ".config/github-event-tasks"
+    try:
+        app_id = private_file(config / "dependabot-app-id").read_text().strip()
+        key = private_file(config / "dependabot-app.pem")
+    except (OSError, ValueError) as exc:
+        raise InvalidRequest("cannot read the GitHub App credentials") from exc
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", app_id):
+        raise InvalidRequest("invalid GitHub App ID")
+
+    def encoded(value):
+        return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+    now = int(time.time())
+    claims = json.dumps({"iat": now - 60, "exp": now + 480, "iss": app_id}).encode()
+    message = encoded(b'{"alg":"RS256","typ":"JWT"}') + b"." + encoded(claims)
+    try:
+        result = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(key)], input=message, capture_output=True,
+            timeout=operation_timeout(15),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise InvalidRequest("GitHub App JWT signing timed out") from exc
+    if result.returncode or not result.stdout:
+        raise InvalidRequest("cannot sign a GitHub App JWT")
+    jwt = (message + b"." + encoded(result.stdout)).decode("ascii")
+    register_credential(jwt, f"app:{app_id}")
+    app = GitHub(None, jwt)
+    installation = app.get_object(f"repos/{repo}/installation")
+    installation_id = installation.get("id")
+    owner, name = repo.lower().split("/")
+    if (not positive_id(installation_id)
+            or ((installation.get("account") or {}).get("login") or "").lower() != owner):
+        raise InvalidRequest("GitHub App installation does not match the subscribed owner")
+    identity = f"installation:{app_id}:{installation_id}"
+    register_credential(jwt, identity)
+    payload = {"repositories": [name], "permissions": permissions}
+    response = app.write("POST", f"app/installations/{installation_id}/access_tokens", payload)
+    if response.get("permissions") != permissions:
+        raise InvalidRequest("installation token permissions do not match the worker profile")
+    token = response.get("token")
+    if not isinstance(token, str) or not token or "\n" in token:
+        raise InvalidRequest("GitHub App did not return an installation token")
+    register_credential(token, identity)
+    return token
+
+
+def installation_github(repo, permissions):
+    return GitHub(repo, app_token(repo, permissions))
+
+
 def merge_source(github):
     if github.repo.lower() == PHAZERVILLE.lower():
         return PHAZERVILLE_SOURCE
@@ -529,20 +597,30 @@ def transition(db, request, phase, thread_id=None, turn_id=None):
     log(phase, request=request["key"], run=request["run_id"], task=link, turn=turn_id)
 
 
-def git(cwd, *args, check=True, token=None):
-    env = {"HOME": str(HOME), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
+def hardened_git(cwd, *args, home, timeout, check=True, token=None, identity=None):
+    env = {"HOME": str(home), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
-    options = ["-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false",
+    options = ["-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false", "-c", "maintenance.auto=false",
                "-c", "credential.helper=", "-c", "http.followRedirects=false"]
+    if identity:
+        name, email = identity
+        options.extend(["-c", f"user.name={name}", "-c", f"user.email={email}"])
     if token:
         env["GITHUB_EVENT_TOKEN"] = token
-        helper = ('!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" '
-                  '"$GITHUB_EVENT_TOKEN"; fi; }; f')
+        helper = ('!f() { [ "$1" = get ] || exit 0; protocol= host=; '
+                  'while IFS= read -r line && [ -n "$line" ]; do case "$line" in '
+                  'protocol=*) protocol=$line;; host=*) host=$line;; esac; done; '
+                  'if [ "$protocol" = protocol=https ] && [ "$host" = host=github.com ]; then '
+                  'printf "username=x-access-token\\npassword=%s\\n" "$GITHUB_EVENT_TOKEN"; fi; }; f')
         options.extend(["-c", f"credential.helper={helper}"])
     return subprocess.run(
         ("git", "--no-replace-objects", *options, "-C", str(cwd), *args),
-        capture_output=True, text=True, errors="replace", env=env, check=check, timeout=operation_timeout(90),
+        capture_output=True, text=True, errors="replace", env=env, check=check, timeout=operation_timeout(timeout),
     )
+
+
+def git(cwd, *args, check=True, token=None):
+    return hardened_git(cwd, *args, home=HOME, timeout=90, check=check, token=token)
 
 
 def merged_pr_identity(api, pr, base):
@@ -1211,7 +1289,7 @@ def process_container(db, api, source, state, request, socket):
             return
         if trunk_ci_green(api, source, pr["merge_commit_sha"]):
             with app_server(socket) as app:
-                if cleanup_task(workspace_github(api.repo), app, request["thread_id"], worktree,
+                if cleanup_task(installation_github(api.repo, CONTENTS_WRITE), app, request["thread_id"], worktree,
                                 source.branch, [pr], bare=state / "commits.git"):
                     transition(db, request, "cleaned")
         return
@@ -1242,12 +1320,13 @@ def discover_containers(api):
     return source, list(container_candidates(api, source))
 
 
-def run_container_subscription(api, socket, *, dry_run=False):
+def run_container_subscription(repo, socket, *, dry_run=False):
     if dry_run:
+        api = installation_github(repo, CONTAINER_READ)
         _, matches = discover_containers(api)
-        log("container_build_preview", repo=api.repo, matches=matches)
+        log("container_build_preview", repo=repo, matches=matches)
         return
-    state = HOME / ".local/state/github-event-tasks" / api.repo / CONTAINER_EVENT
+    state = HOME / ".local/state/github-event-tasks" / repo / CONTAINER_EVENT
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "poll.lock").open("a") as lock:
         try:
@@ -1259,11 +1338,12 @@ def run_container_subscription(api, socket, *, dry_run=False):
                 key TEXT PRIMARY KEY, number INTEGER, head TEXT, branch TEXT, tag TEXT,
                 run_id INTEGER, attempt INTEGER, job_id INTEGER, phase TEXT DEFAULT 'queued',
                 thread_id TEXT, turn_id TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
-            reconcile_containers(db, api.repo, socket)
+            reconcile_containers(db, repo, socket)
             try:
+                api = installation_github(repo, CONTAINER_READ)
                 source, matches = discover_containers(api)
             except GitHubError as exc:
-                log("github_discovery_failed", repo=api.repo, reason=str(exc))
+                log("github_discovery_failed", repo=repo, reason=str(exc))
                 return
             if source is None:
                 return
@@ -1445,7 +1525,10 @@ def poll_subscriptions(subscriptions, socket, token):
                         log("unsupported_event", repo=repo, event_type=event)
                         continue
                     try:
-                        handler(GitHub(repo, token), socket)
+                        if event == CONTAINER_EVENT:
+                            handler(repo, socket)
+                        else:
+                            handler(GitHub(repo, token), socket)
                     except (*POLL_ERRORS, sqlite3.Error) as exc:
                         log("subscription_failed", repo=repo, event_type=event, reason=error_reason(exc))
 
@@ -1589,7 +1672,7 @@ def main():
     if args.preview_container_builds:
         if not valid_repo(args.repo):
             parser.error("--preview-container-builds requires --repo OWNER/REPO")
-        run_container_subscription(GitHub(args.repo.lower(), github_token()), None, dry_run=True)
+        run_container_subscription(args.repo.lower(), None, dry_run=True)
         return
     if not (args.replay or args.dry_run):
         poller = "keep_workflows_alive" if args.keep_workflows_alive else "github_events"
@@ -1611,7 +1694,8 @@ def main():
         keep_workflows_alive(subscriptions, args.dry_run)
     elif any(events - {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT} for events in subscriptions.values()):
         if socket.is_socket():
-            poll_subscriptions(subscriptions, socket, github_token())
+            token = github_token() if any(MERGE_EVENT in events for events in subscriptions.values()) else None
+            poll_subscriptions(subscriptions, socket, token)
         else:
             log("app_server_unavailable", poller="github_events", socket=str(socket))
 

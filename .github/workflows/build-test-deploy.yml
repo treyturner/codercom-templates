@@ -43,8 +43,21 @@ jobs:
           cp .github/terraform-tests/workspace.tftest.hcl "$TEMPLATE/ci-tests/"
           if [[ "$TEMPLATE" == codex ]]; then
             cat .github/terraform-tests/codex-events.hcl >> "$TEMPLATE/ci-tests/workspace.tftest.hcl"
+            plan="$RUNNER_TEMP/codex-test-plans.jsonl"
+            if ! terraform -chdir="$TEMPLATE" test -test-directory=ci-tests -json -verbose > "$plan"; then
+              jq -r 'select(.type == "diagnostic") | .["@message"]' "$plan"
+              exit 1
+            fi
+            jq -r 'select(.type == "test_summary") | .["@message"]' "$plan"
+          else
+            terraform -chdir="$TEMPLATE" test -test-directory=ci-tests -no-color
           fi
-          terraform -chdir="$TEMPLATE" test -test-directory=ci-tests -no-color
+      - name: Smoke test rendered event startup scripts
+        if: matrix.template == 'codex'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/event-smoke"
+          "$RUNNER_TEMP/event-smoke/bin/pip" install websockets==15.0.1 PyYAML==6.0.3 semantic-version==2.10.0
+          "$RUNNER_TEMP/event-smoke/bin/python" -B .github/scripts/smoke_event_scripts.py "$RUNNER_TEMP/codex-test-plans.jsonl"
 
   poller:
     name: Test GitHub event tasks

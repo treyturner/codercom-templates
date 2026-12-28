@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -157,6 +158,16 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(self.worktree.exists())
         self.assertEqual(self.remote_head(), self.head)
 
+    def test_remote_delete_denial_keeps_checkout_branch_and_task(self):
+        self.clone()
+        self.git(self.remote, "config", "receive.denyDeletes", "true")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cleanup(staging=self.staging)
+        self.assertEqual(self.remote_head(), self.head)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.archived)
+
     def test_archive_failure_retries_after_local_and_remote_cleanup(self):
         self.clone()
         rpc = self.app.call.side_effect
@@ -232,11 +243,14 @@ class CompletionTests(unittest.TestCase):
             api.get_object.side_effect = lambda path="": pr if path else {"id": 3}
             app = Mock()
             with (patch.object(dependabot, "monitor", return_value=False) as monitor,
+                  patch.object(dependabot, "scoped_client", return_value=api) as credential,
                   patch.object(dependabot, "cleanup_task", return_value=True) as cleanup):
                 dependabot.cleanup_batch(db, api, app, batch, state / "task", state, 100)
                 cleanup.assert_not_called()
+                credential.assert_not_called()
                 monitor.return_value = True
                 dependabot.cleanup_batch(db, api, app, batch, state / "task", state, 101)
                 cleanup.assert_called_once_with(api, app, THREAD, state / "task", "main", [pr],
                                                 staging=state / "cleanup-fixture")
                 self.assertTrue(batch["cleanup_done"])
+                credential.assert_called_once_with(api.repo, poll.CONTENTS_WRITE)
