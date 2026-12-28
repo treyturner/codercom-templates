@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ import alert_graph as graph
 import alert_repair
 import alerts
 import dependabot as dep
+import poll
 from poll import GitHubError, InvalidRequest
 
 BASE = "a" * 40
@@ -103,11 +105,9 @@ class RuntimeTests(unittest.TestCase):
     def test_resolver_uses_configured_mise_node_without_global_alias(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         install = home / ".local/share/mise/installs/node"
-        run = subprocess.run
+        popen = subprocess.Popen
 
         def lookup(command, **kwargs):
-            if command[0] != "/usr/bin/mise":
-                return run(command, **kwargs)
             self.assertEqual(command, expected)
             self.assertEqual(kwargs["cwd"], "/")
             self.assertEqual(kwargs["env"], {"HOME": str(home), "PATH": os.defpath, "MISE_OFFLINE": "1"})
@@ -125,10 +125,10 @@ class RuntimeTests(unittest.TestCase):
                     executable.write_text("#!/bin/sh\nexit 0\n")
                     executable.chmod(0o700)
                 manifest = {"engines": {"node": engine}} if engine else {}
-                with patch.object(subprocess, "run", side_effect=lookup) as calls:
+                with (patch.object(subprocess, "run", side_effect=lookup),
+                      patch.object(subprocess, "Popen", wraps=popen) as spawn):
                     alert_repair.resolve(graph.NPM, json.dumps(manifest), lock("6.7.0"), None, ["qs"])
-                self.assertEqual(calls.call_args_list[0].args[0], expected)
-                self.assertEqual(calls.call_args_list[1].args[0][0], str(binaries / "npm"))
+                self.assertEqual(spawn.call_args.args[0][0], str(binaries / "npm"))
                 self.assertFalse((install / "global").exists())
 
     def test_unavailable_exact_pin_does_not_fall_back(self):
@@ -186,8 +186,9 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(dep.git_head(checkout), self.batch["head"])
 
     def test_lost_create_response_reconciles_after_restart_without_second_push(self):
-        writer = Mock()
-        writer.write.side_effect = GitHubError("connection lost")
+        writer = poll.GitHub(REPO, "fixture-publisher")
+        writer.opener = Mock()
+        writer.opener.open.side_effect = OSError("connection lost")
         with (patch.object(alerts, "client", return_value=writer), patch.object(alerts, "discover", return_value=plan()),
               patch.object(alerts, "default_head", return_value=BASE),
               patch.object(dep, "git", return_value=Mock(stdout="")) as git):
@@ -195,13 +196,69 @@ class HandlerTests(unittest.TestCase):
                 alerts.publish(self.db, self.api, self.batch, self.root, False)
             with closing(dep.ledger(self.root / "db")) as restarted:
                 record = json.loads(restarted.execute("SELECT record FROM batches").fetchone()[0])
+                self.assertTrue(record["creating_pr"])
                 with self.assertRaises(InvalidRequest):
                     alerts.publish(restarted, self.api, record, self.root, False)
                 self.api.collection.return_value = [pr()]
                 self.api.get_object.return_value = pr()
                 alerts.publish(restarted, self.api, record, self.root, False)
             self.assertEqual(record["pr"], 8)
-            self.assertEqual(writer.write.call_count, 1)
+            writer.opener.open.assert_called_once()
+            self.assertEqual(sum(call.args[1] == "push" for call in git.call_args_list), 1)
+
+    def test_deadline_before_pr_dispatch_keeps_publication_eligible(self):
+        with patch.object(poll.time, "monotonic", return_value=100) as clock:
+            self.check_unsent_pr_retries(poll.time_budget(1), lambda: setattr(clock, "return_value", 102),
+                                         poll.PollDeadline)
+
+    def test_late_credential_cooldown_keeps_publication_eligible(self):
+        self.enterContext(patch.object(poll, "HOME", self.root))
+        credential = poll.credential_key("fixture-publisher")
+
+        def limited():
+            # Simulate another worker setting the cooldown after the push and
+            # final GitHub head check, before the POST enters the transport.
+            path = poll.pause_file().with_name("schedule.sqlite3")
+            with closing(poll.sqlite3.connect(path)) as scheduler:
+                scheduler.execute("INSERT INTO cooldowns VALUES (?, ?)", (credential, 1120))
+                scheduler.commit()
+
+        with patch.object(poll.time, "time", return_value=1000) as clock:
+            self.check_unsent_pr_retries(poll.scheduled_pass("dependabot"), limited, GitHubError,
+                                         resume=lambda: setattr(clock, "return_value", 1120))
+
+    def check_unsent_pr_retries(self, first_pass, stop, error, *, resume=lambda: None):
+        writer = poll.GitHub(REPO, "fixture-publisher")
+        writer.opener = Mock()
+        reply = io.BytesIO(json.dumps(pr()).encode())
+        reply.status = 201
+        reply.headers = {}
+        writer.opener.open.return_value = reply
+        dep.save(self.db, self.batch)
+        ref = f"refs/heads/{self.batch['branch']}"
+
+        def final_head(*args):
+            stop()
+            return BASE
+
+        with (patch.object(poll, "HOME", self.root),
+              patch.object(alerts, "client", return_value=writer), patch.object(alerts, "discover", return_value=plan()),
+              patch.object(alerts, "default_head", side_effect=final_head) as default_head,
+              patch.object(dep, "git", side_effect=[Mock(stdout=""), Mock(), Mock(stdout=f"{HEAD}\t{ref}")]) as git):
+            with first_pass, self.assertRaises(error):
+                alerts.publish(self.db, self.api, self.batch, self.root, False)
+            writer.opener.open.assert_not_called()
+            resume()
+            default_head.side_effect = None
+            default_head.return_value = BASE
+            with closing(dep.ledger(self.root / "db")) as restarted, poll.scheduled_pass("dependabot"):
+                record = json.loads(restarted.execute("SELECT record FROM batches").fetchone()[0])
+                self.assertNotIn("creating_pr", record)
+                self.assertEqual(record["phase"], "publishing")
+                alerts.publish(restarted, self.api, record, self.root, False)
+                self.assertEqual((record["pr"], record["phase"]), (8, "review"))
+            writer.opener.open.assert_called_once()
+            self.assertEqual(writer.opener.open.call_args.args[0].get_method(), "POST")
             self.assertEqual(sum(call.args[1] == "push" for call in git.call_args_list), 1)
 
     def test_race_and_manual_head_change(self):
@@ -309,7 +366,8 @@ class HandlerTests(unittest.TestCase):
 
         with (patch.dict(os.environ, GITHUB_EVENT_SUBSCRIPTIONS_B64=encoded),
               patch("sys.argv", ["dependabot.py"]), patch.object(Path, "is_socket", return_value=True),
-              patch.object(dep, "HOME", self.root), patch.object(dep, "polling_paused", return_value=False),
+              patch.object(dep, "HOME", self.root), patch.object(poll, "HOME", self.root),
+              patch.object(dep, "polling_paused", return_value=False),
               patch.object(alerts, "client", side_effect=scoped), patch.object(alerts, "discover", return_value=plan()),
               patch.object(alerts, "prepare", side_effect=prepared), patch.object(alerts, "default_head", return_value=BASE),
               patch.object(dep, "git", return_value=Mock(stdout="")), patch.object(alerts, "unix_connect"),

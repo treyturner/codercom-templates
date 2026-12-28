@@ -35,6 +35,10 @@ github-event-tasks --resume
 
 The pause override persists on the workspace home volume across restarts. Each scheduled handler logs `github_event_poll_disabled_override` with its name when it wakes up and skips a pass. A pass already underway can finish. After resuming, handlers run on their next scheduled wake or at workspace startup.
 
+The workers share a 240-second pass budget and give each repository up to 80 seconds inside it. Each schedule persists a rotating starting repository so a slow repository cannot always go first. Isolated lockfile resolution gets up to 60 seconds within that repository's budget. Rate-limit deadlines persist by credential and are shared across workers using that credential. Installation cooldowns survive token rotation.
+
+`github-event-tasks --status --repo OWNER/REPO` reads the workspace pause flag, App Server socket, cooldowns, and matching ledgers. Pending entries show their phase age when the ledger has a timestamp and an available reason. Restore the socket or wait for an indicated cooldown, resume polling if paused, then allow the next scheduled pass to reconcile. If a start remains ambiguous, inspect the native task and Coder script logs from the reported ledger. Keep the ledger and checkout so the next pass can recover any accepted thread or turn by identity.
+
 ## RepairUpstreamContainerBuild
 
 For repositories that package upstream releases in Docker, add this line to **GitHub event subscriptions** and enable **GitHub event tasks**.

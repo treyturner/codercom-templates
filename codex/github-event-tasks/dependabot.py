@@ -21,8 +21,9 @@ from urllib.parse import urlencode
 
 from poll import (
     AppServer, DEPENDABOT_EVENT, GitHub, GitHubError, HOME, InvalidRequest, MODEL, POLL_ERRORS,
-    RpcError, SHA, THREAD_ID, cleanup_task, github_token, log, merged_pr_identity, parse_subscriptions,
-    polling_paused, positive_id, unix_connect,
+    RpcError, SHA, THREAD_ID, app_server_socket, cleanup_task, github_token, log, merged_pr_identity,
+    operation_timeout, parse_subscriptions, polling_paused, positive_id, register_credential,
+    repository_budget, rotated_repositories, scheduled_pass, unix_connect,
 )
 
 BOT = "dependabot[bot]"
@@ -127,11 +128,14 @@ def app_token(repo, *, preview=False, permissions=None):
     claims = json.dumps({"iat": now - 60, "exp": now + 480, "iss": app_id}).encode()
     message = encoded(b'{"alg":"RS256","typ":"JWT"}') + b"." + encoded(claims)
     result = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(key)], input=message, capture_output=True, timeout=15,
+        ["openssl", "dgst", "-sha256", "-sign", str(key)], input=message, capture_output=True,
+        timeout=operation_timeout(15),
     )
     if result.returncode or not result.stdout:
         raise InvalidRequest("cannot sign a GitHub App JWT")
-    app = GitHub(None, (message + b"." + encoded(result.stdout)).decode("ascii"))
+    jwt = (message + b"." + encoded(result.stdout)).decode("ascii")
+    register_credential(jwt, f"app:{app_id}")
+    app = GitHub(None, jwt)
     installation = app.get_object(f"repos/{repo}/installation")
     installation_id = installation.get("id")
     owner, name = repo.split("/")
@@ -143,12 +147,15 @@ def app_token(repo, *, preview=False, permissions=None):
         payload["permissions"] = permissions
     elif repo == LDP:
         payload["permissions"] = LDP_PREVIEW_PERMISSIONS if preview else LDP_APP_PERMISSIONS
+    identity = f"installation:{app_id}:{installation_id}"
+    register_credential(jwt, identity)
     response = app.write("POST", f"app/installations/{installation_id}/access_tokens", payload)
     if "permissions" in payload and response.get("permissions") != payload["permissions"]:
         raise InvalidRequest("installation token permissions do not match the maintenance policy")
     token = response.get("token")
     if not isinstance(token, str) or not token or "\n" in token:
         raise InvalidRequest("GitHub App did not return an installation token")
+    register_credential(token, identity)
     return token
 
 
@@ -211,7 +218,7 @@ def git(worktree, *args, token=None, check=True):
         options.extend(["-c", f"credential.helper={helper}"])
     return subprocess.run(
         ["git", *options, "-C", str(worktree), *args], env=env, check=check,
-        capture_output=True, text=True, errors="replace", timeout=60,
+        capture_output=True, text=True, errors="replace", timeout=operation_timeout(60),
     )
 
 
@@ -501,6 +508,9 @@ def ledger(path):
 
 
 def save(db, batch):
+    previous = db.execute("SELECT record FROM batches WHERE id = ?", (batch["id"],)).fetchone()
+    if "phase_since" not in batch or (previous and json.loads(previous[0])["phase"] != batch["phase"]):
+        batch["phase_since"] = int(time.time())
     db.execute(
         "INSERT INTO batches VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET record = excluded.record",
         (batch["id"], json.dumps(batch)),
@@ -1132,6 +1142,7 @@ def deliver_notice(db, app, api, batch, worktree):
                 log("dependabot_thread_unconfirmed", repo=api.repo, batch=batch["id"])
                 return
         else:
+            operation_timeout(20)
             batch["creating_thread"] = True
             save(db, batch)
             thread_id = app.call("thread/start", {**config, "ephemeral": False})["thread"]["id"]
@@ -1155,6 +1166,7 @@ def deliver_notice(db, app, api, batch, worktree):
         return
     if thread_id not in app.call("thread/loaded/list", {})["data"]:
         app.call("thread/resume", {**config, "threadId": thread_id, "excludeTurns": True})
+    operation_timeout(20)
     entry.update(state="sending", prompt=batch_prompt(api, batch, key, entry["message"]))
     save(db, batch)
     app.call("turn/start", {
@@ -1248,7 +1260,7 @@ def service_repo(api, socket, state, now, *, coordinate_alerts=False):
                        and batch.get("thread") and not batch.get("cleanup_done")]
             if active is None and not backlog and not cleanup:
                 return
-            with unix_connect(str(socket), open_timeout=8) as ws:
+            with unix_connect(str(socket), open_timeout=operation_timeout(8), close_timeout=1) as ws:
                 app = AppServer(ws)
                 if active is not None:
                     worktree = batch_checkout(api.repo, active)
@@ -1264,10 +1276,13 @@ def service_repo(api, socket, state, now, *, coordinate_alerts=False):
                         reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest)) else "Git command failed"
                         status = exc.status if isinstance(exc, GitHubError) else None
                         log("dependabot_batch_blocked", repo=api.repo, batch=active["id"], reason=reason)
+                        active["blocked"] = reason
                         api_failed = isinstance(exc, GitHubError)
                         if not api_failed:
                             notice(active, f"controller-{active['phase']}-{type(exc).__name__}-{status}",
                                    f"The batch is blocked in {active['phase']}. Check Coder script logs and the local checkout.")
+                    else:
+                        active.pop("blocked", None)
                     finally:
                         save(db, active)
                     if not api_failed and (active["phase"] in TERMINAL or not active.get("ci_pauses")):
@@ -1316,46 +1331,54 @@ def main():
         return
     encoded = os.environ.get("GITHUB_EVENT_SUBSCRIPTIONS_B64", "")
     subscriptions = parse_subscriptions(base64.b64decode(encoded, validate=True).decode())
+    repos = {}
     for repo, events in subscriptions.items():
         stacked = DEPENDABOT_EVENT in events and repo in WORKFLOWS
         security = alerts.EVENT in events
         if DEPENDABOT_EVENT in events and not stacked:
             log("dependabot_policy_missing", repo=repo)
-        if not stacked and not security:
-            continue
-        try:
-            state = HOME / ".local/state/github-event-tasks" / repo / DEPENDABOT_EVENT
-            if args.acknowledge:
-                if stacked and args.acknowledge[0].lower() == repo:
-                    acknowledge(state, args.acknowledge[1])
-                    return
-                continue
-            if args.dry_run:
-                if security:
-                    alerts.preview(repo, stacked, args.resolve)
-                if not stacked:
-                    continue
-                api = GitHub(repo, app_token(repo, preview=True) if repo == LDP else github_token())
-                repo_id, base = fetch_sources(api)
-                log("dependabot_preview", repo=repo, base=base, sources=verified_sources(api, repo_id))
-                continue
-            socket = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "app-server-control/app-server-control.sock"
-            if not socket.is_socket():
-                log("dependabot_app_server_unavailable", repo=repo)
-                continue
-            if stacked:
-                service_repo(GitHub(repo, app_token(repo)), socket, state, int(time.time()),
-                             coordinate_alerts=security)
-            if security:
-                service_alerts(repo, socket, state, stacked)
-        except (*POLL_ERRORS, subprocess.SubprocessError, sqlite3.Error, KeyError, ValueError,
-                TypeError, AttributeError) as exc:
-            reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest, RpcError)) else type(exc).__name__
-            log("dependabot_poll_failed", repo=repo, reason=reason)
-            if args.acknowledge:
-                raise SystemExit(1) from None
+        if stacked or security:
+            repos[repo] = (stacked, security)
     if args.acknowledge:
-        parser.error("the repository must have an active Dependabot subscription")
+        repo, key = args.acknowledge
+        repo = repo.lower()
+        if not repos.get(repo, (False, False))[0]:
+            parser.error("the repository must have an active Dependabot subscription")
+        try:
+            acknowledge(HOME / ".local/state/github-event-tasks" / repo / DEPENDABOT_EVENT, key)
+        except (*POLL_ERRORS, sqlite3.Error) as exc:
+            log("dependabot_poll_failed", repo=repo, reason=str(exc))
+            raise SystemExit(1) from None
+        return
+    if not repos:
+        return
+    socket = app_server_socket()
+    if not args.dry_run and not socket.is_socket():
+        log("app_server_unavailable", poller="dependabot", socket=str(socket))
+        return
+    with scheduled_pass("dependabot", persist=not args.dry_run) as db:
+        for repo in rotated_repositories(repos, "dependabot", db):
+            with repository_budget(repo, "dependabot"):
+                stacked, security = repos[repo]
+                state = HOME / ".local/state/github-event-tasks" / repo / DEPENDABOT_EVENT
+                try:
+                    if args.dry_run:
+                        if security:
+                            alerts.preview(repo, stacked, args.resolve)
+                        if stacked:
+                            api = GitHub(repo, app_token(repo, preview=True) if repo == LDP else github_token())
+                            repo_id, base = fetch_sources(api)
+                            log("dependabot_preview", repo=repo, base=base, sources=verified_sources(api, repo_id))
+                        continue
+                    if stacked:
+                        service_repo(GitHub(repo, app_token(repo)), socket, state, int(time.time()),
+                                     coordinate_alerts=security)
+                    if security:
+                        service_alerts(repo, socket, state, stacked)
+                except (*POLL_ERRORS, subprocess.SubprocessError, sqlite3.Error, KeyError, ValueError,
+                        TypeError, AttributeError) as exc:
+                    reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest, RpcError)) else type(exc).__name__
+                    log("dependabot_poll_failed", repo=repo, reason=reason)
 
 
 def acknowledge(state, key):

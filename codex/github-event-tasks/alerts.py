@@ -184,8 +184,11 @@ def publish(db, api, batch, worktree, stacked):
             raise InvalidRequest("security branch has unexpected commits")
         if default_head(api, batch["target"]) != batch["base"]:
             raise InvalidRequest("default branch moved after push, inspect security branch")
-        batch["creating_pr"] = True
-        dep.save(db, batch)
+
+        def mark_creating():
+            batch["creating_pr"] = True
+            dep.save(db, batch)
+
         body = (f"Compatible updates to `{batch['path']}` only. The lockfile no longer matches the vulnerable "
                 f"ranges of alerts {batch['improved']}.\n\nOther alerts requiring separate verification or repair "
                 f"{residual(batch, batch['improved'])}. Existing Dependabot PRs {sorted(batch['sources'])}.\n\n"
@@ -193,7 +196,8 @@ def publish(db, api, batch, worktree, stacked):
                 "The resolver disabled lifecycle scripts. GitHub alert closure is checked after merge.\n\n"
                 f"<!-- alert-repair:{batch['id']} -->")
         pr = writer.write("POST", "pulls", {"head": batch["branch"], "base": batch["target"],
-                          "title": "Update locked dependencies for security advisories", "body": body})
+                          "title": "Update locked dependencies for security advisories", "body": body},
+                          before_send=mark_creating)
     check_identity(api, batch, pr)
     batch.update(pr=pr["number"], phase="review")
     dep.notice(batch, "review", f"Review {dep.pr_link(api, batch['pr'])}. Check the lock-only diff and report "
@@ -326,7 +330,7 @@ def service(repo, socket, state, stacked, stack_active):
                 unsent = any(entry["state"] != "sent" for entry in batch["notices"].values())
                 if batch["phase"] == "closed" or (not unsent and batch["phase"] != "complete"):
                     continue
-                with unix_connect(str(socket), open_timeout=8) as ws:
+                with unix_connect(str(socket), open_timeout=dep.operation_timeout(8), close_timeout=1) as ws:
                     app = AppServer(ws)
                     if unsent:
                         dep.deliver_notice(db, app, api, batch, worktree)
