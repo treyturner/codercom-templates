@@ -15,6 +15,7 @@ run "event_script_sizes" {
         example/firmware ResolveUpstreamMergeConflict KeepWorkflowsAlive
         example/site StackDependabotUpdates ResolveDependabotAlerts
         example/tests ResolveDependabotAlerts
+        example/docker-widget RepairUpstreamContainerBuild
       SUBSCRIPTIONS
     }
   }
