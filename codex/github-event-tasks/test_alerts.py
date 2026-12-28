@@ -198,6 +198,7 @@ class HandlerTests(unittest.TestCase):
                 with self.assertRaises(InvalidRequest):
                     alerts.publish(restarted, self.api, record, self.root, False)
                 self.api.collection.return_value = [pr()]
+                self.api.get_object.return_value = pr()
                 alerts.publish(restarted, self.api, record, self.root, False)
             self.assertEqual(record["pr"], 8)
             self.assertEqual(writer.write.call_count, 1)
@@ -241,6 +242,54 @@ class HandlerTests(unittest.TestCase):
         with patch.object(dep, "fetch_sources") as fetch:
             dep.service_repo(self.api, None, state, 0, coordinate_alerts=True)
             fetch.assert_not_called()
+
+    def test_only_verified_unmerged_closure_releases_a_changed_head(self):
+        self.batch.update(phase="review", pr=8)
+        self.check_verified_unmerged_closure()
+
+    def test_lost_publication_recovers_verified_unmerged_closure(self):
+        self.batch["creating_pr"] = True
+        # The list has the tracked branch but can lag the PR detail.
+        self.api.collection.return_value = [pr()]
+        self.check_verified_unmerged_closure()
+        self.api.get_object.assert_called_with("pulls/8")
+
+    def check_verified_unmerged_closure(self):
+        state = self.root / dep.DEPENDABOT_EVENT
+        alert_state = self.root / alerts.EVENT
+        alert_state.mkdir()
+        dep.notice(self.batch, "review", "Pending review")
+        self.enterContext(patch.object(dep, "HOME", self.root))
+        worktree = dep.batch_checkout(self.api.repo, self.batch)
+        worktree.mkdir(parents=True)
+        local_edit = worktree / "local-edit"
+        local_edit.write_text("maintainer's work")
+        with closing(dep.ledger(alert_state / "alerts.sqlite3")) as db:
+            dep.save(db, self.batch)
+        changed = pr()
+        changed["head"]["sha"] = MERGE
+        closed = dict(changed, state="closed", merged=False)
+        with (patch.object(alerts, "client", return_value=self.api),
+              patch.object(alerts, "unix_connect") as connect,
+              patch.object(alerts, "observe_ci") as ci,
+              patch.object(dep, "fetch_sources", return_value=(7, BASE)) as fetch,
+              patch.object(dep, "verified_sources", return_value=[])):
+            for unverified in (changed, dict(closed, merged=True), dict(closed, merged=None),
+                               dict(closed, number=9), dict(closed, body="unrelated PR")):
+                self.api.get_object.return_value = unverified
+                dep.service_alerts(self.api.repo, None, state, True)
+                self.assertTrue(alerts.pending(alert_state))
+                dep.service_repo(self.api, None, state, 0, coordinate_alerts=True)
+                fetch.assert_not_called()
+            self.api.get_object.return_value = closed
+            dep.service_alerts(self.api.repo, None, state, True)
+            self.assertFalse(alerts.pending(alert_state))
+            dep.service_repo(self.api, None, state, 0, coordinate_alerts=True)
+            fetch.assert_called_once_with(self.api)
+            connect.assert_not_called()
+            ci.assert_not_called()
+        self.api.write.assert_not_called()
+        self.assertEqual(local_edit.read_text(), "maintainer's work")
 
     def test_real_entry_point_replay_tracks_one_pr_and_one_notice(self):
         # Exercise the live CLI routing and durable ledger while keeping writes local.

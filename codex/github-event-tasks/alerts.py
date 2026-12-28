@@ -132,13 +132,23 @@ def prepare(api, batch, plan, worktree):
     batch.update(head=head, improved=fixed, phase="publishing")
 
 
-def check_identity(api, batch, pr):
+def check_identity(api, batch, pr, *, require_head=True):
     if (not positive_id(pr.get("number")) or pr["number"] != batch.get("pr", pr["number"])
-            or pr["head"]["ref"] != batch["branch"] or pr["head"]["sha"] != batch["head"]
+            or pr["head"]["ref"] != batch["branch"] or (require_head and pr["head"]["sha"] != batch["head"])
             or pr["base"]["ref"] != batch["target"]
             or any((pr[side].get("repo") or {}).get("id") != batch["repo_id"] for side in ("head", "base"))
             or f"<!-- alert-repair:{batch['id']} -->" not in (pr.get("body") or "")):
         raise InvalidRequest("repair PR identity or head changed, inspect before continuing")
+
+
+def observe_unmerged_closure(api, batch, pr, worktree):
+    if pr.get("state") != "closed" or pr.get("merged") is not False:
+        return False
+    check_identity(api, batch, pr, require_head=False)
+    batch.update(pr=pr["number"], phase="closed")
+    log("alert_repair_closed", repo=api.repo, pr=batch["pr"], checkout=str(worktree),
+        head_changed=pr["head"].get("sha") != batch["head"])
+    return True
 
 
 def publish(db, api, batch, worktree, stacked):
@@ -147,7 +157,14 @@ def publish(db, api, batch, worktree, stacked):
     if len(existing) > 1:
         raise InvalidRequest("multiple repair PRs require reconciliation")
     if existing:
-        pr = existing[0]
+        number = existing[0].get("number")
+        if not positive_id(number):
+            raise InvalidRequest("unexpected repair PR number during reconciliation")
+        pr = api.get_object(f"pulls/{number}")
+        if pr.get("number") != number:
+            raise InvalidRequest("unexpected repair PR detail during reconciliation")
+        if observe_unmerged_closure(api, batch, pr, worktree):
+            return
     elif batch.get("creating_pr"):
         raise InvalidRequest("unconfirmed PR creation, inspect GitHub before retrying")
     else:
@@ -210,13 +227,11 @@ def observe_ci(api, batch, event, branch, sha):
 
 def observe(api, batch, worktree):
     pr = api.get_object(f"pulls/{batch['pr']}")
+    if observe_unmerged_closure(api, batch, pr, worktree):
+        return
     check_identity(api, batch, pr)
     if pr["state"] == "open":
         observe_ci(api, batch, "pull_request", batch["branch"], batch["head"])
-        return
-    if pr.get("merged") is False:
-        batch["phase"] = "closed"
-        log("alert_repair_closed", repo=api.repo, pr=batch["pr"])
         return
     if not dep.merged_pr_identity(api, pr, batch["target"]):
         raise InvalidRequest("cannot verify merged security PR")
@@ -309,7 +324,7 @@ def service(repo, socket, state, stacked, stack_active):
                 batch.pop("blocked", None)
                 dep.save(db, batch)
                 unsent = any(entry["state"] != "sent" for entry in batch["notices"].values())
-                if not unsent and batch["phase"] != "complete":
+                if batch["phase"] == "closed" or (not unsent and batch["phase"] != "complete"):
                     continue
                 with unix_connect(str(socket), open_timeout=8) as ws:
                     app = AppServer(ws)
