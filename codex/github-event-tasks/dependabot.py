@@ -15,17 +15,22 @@ import subprocess
 import time
 import tomllib
 from contextlib import closing
+from copy import deepcopy
+from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
+from urllib.request import Request, build_opener
 
 import yaml
 
 from alert_graph import DEPENDENCIES, NAME, PNPM, unique
 from poll import (
     APP_OVERLOADED, CONTENTS_WRITE, DEPENDABOT_EVENT, PR_WRITE, REPO_READ, STACK_PUBLISH, STACK_READ,
-    AppTransportError, GitHub, GitHubError, HOME, InvalidRequest, MODEL, POLL_ERRORS, RpcError, SHA,
+    AppTransportError, GitHub, GitHubError, HOME, InvalidRequest, MODEL, NoRedirect, POLL_ERRORS, RpcError, SHA,
     THREAD_ID, app_server, app_server_socket, app_token, cleanup_task, error_reason, hardened_git,
-    live_turn, log, merged_pr_identity, operation_timeout, overload_backoff, parse_subscriptions,
+    github_json, live_turn, log, merged_pr_identity, operation_timeout, overload_backoff, parse_subscriptions,
     polling_paused, positive_id, repository_budget, rotated_repositories, scheduled_pass,
     thread_history, turn_matching_prompt,
 )
@@ -63,6 +68,15 @@ LDP_TOFU_ROOTS = {
     )),
 }
 NUREVOLUTION = "treyturner/nurevolution.net"
+PRODUCTION_WORKFLOWS = {"verify.yml": "push", "codeql.yml": "push", "deploy.yml": "workflow_run"}
+PRODUCTION_SOURCE = {f".github/workflows/{name}" for name in PRODUCTION_WORKFLOWS} | {
+    ".github/scripts/deployment_source.py",
+}
+PROMOTION_STEPS = {
+    "Recheck the release after waiting for deployment concurrency",
+    "Validate release hashes and source identity",
+    "Promote with independently verified release tooling",
+}
 LOCKFILES = {"uv.lock", "package-lock.json", "pnpm-lock.yaml", "npm-shrinkwrap.json", "yarn.lock"}
 SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
 PNPM_DENIAL = re.compile(rf"({NAME.pattern})@({SEMVER_NUMBER}\.{SEMVER_NUMBER}\.{SEMVER_NUMBER})")
@@ -592,8 +606,8 @@ def freeze(db, repo, base, sources, now):
     return batch
 
 
-def notice(batch, key, message):
-    batch["notices"].setdefault(key, {"message": message, "state": "pending"})
+def notice(batch, key, message, **metadata):
+    batch["notices"].setdefault(key, {"message": message, "state": "pending", **metadata})
 
 
 def pr_link(api, number):
@@ -715,7 +729,10 @@ def capture_failure(api, batch, worktree, run):
     extra = (f" The merged commit is {merge_sha}. Commit the fix on a local branch starting at "
              "refs/remotes/batch-target/main and leave it checked out for PR publication."
              if phase == "post-merge" else " Commit any repair locally in this checkout.")
-    notice(batch, key, f"Investigate the failed {phase} run {url}.{extra} Log excerpts are in .git/batch-reports/{key}.log.")
+    metadata = {"provenance": {"kind": "postmerge_failure", "merge_sha": merge_sha,
+                               "run": run["id"], "attempt": run["run_attempt"]}} if phase == "post-merge" else {}
+    notice(batch, key, f"Investigate the failed {phase} run {url}.{extra} Log excerpts are in .git/batch-reports/{key}.log.",
+           **metadata)
 
 
 def repository_actions_enabled(api):
@@ -862,6 +879,344 @@ def github_ancestor(api, base, head):
     return comparison.get("status") == "ahead"
 
 
+def production_tip(api):
+    repo = api.get_object()
+    if (repo.get("full_name") != NUREVOLUTION or repo.get("visibility") != "public"
+            or repo.get("archived") is not False or repo.get("default_branch") != "main"):
+        raise InvalidRequest("unexpected production repository")
+    ref = api.get_object("git/ref/heads/main")
+    obj = ref.get("object") or {}
+    if ref.get("ref") != "refs/heads/main" or obj.get("type") != "commit" or not full_sha(obj.get("sha")):
+        raise InvalidRequest("unexpected production main ref")
+    return obj["sha"]
+
+
+def comparison_paths(api, base, head):
+    comparison = api.get_object(query(f"compare/{base}...{head}", per_page=1, page=1))
+    if (comparison.get("status") != "ahead" or (comparison.get("base_commit") or {}).get("sha") != base
+            or (comparison.get("merge_base_commit") or {}).get("sha") != base
+            or not positive_id(comparison.get("ahead_by"))
+            or type(comparison.get("behind_by")) is not int or comparison["behind_by"] != 0):
+        return None
+    files = comparison.get("files")
+    if not isinstance(files, list) or not 0 < len(files) < 300:
+        return None
+    paths = set()
+    for file in files:
+        if not isinstance(file, dict):
+            return None
+        status = file.get("status")
+        if status == "renamed":
+            names = (file.get("filename"), file.get("previous_filename"))
+        elif status in ("added", "removed", "modified", "changed") and "previous_filename" not in file:
+            names = (file.get("filename"),)
+        else:
+            return None
+        for name in names:
+            if (not isinstance(name, str) or any(part in ("", ".", "..") for part in name.split("/"))
+                    or name in paths):
+                return None
+            paths.add(name)
+    return paths
+
+
+def preserved_batch_paths(api, batch, candidate):
+    original = batch["merge_sha"]
+    if candidate == original or not full_sha(original) or not positive_id(batch.get("pr")):
+        return None
+    pr = api.get_object(f"pulls/{batch['pr']}")
+    if (not merged_pr_identity(api, pr, "main") or pr["number"] != batch["pr"]
+            or pr["head"]["ref"] != batch["branch"] or pr["head"]["sha"] != batch["head"]
+            or pr["merge_commit_sha"] != original or pr.get("merged_at") != batch["merged_at"]
+            or (not batch.get("direct") and not tracked_pr(api, batch, pr))):
+        return None
+    merge = api.get_object(f"commits/{original}")
+    parents = merge.get("parents")
+    if (merge.get("sha") != original or not isinstance(parents, list) or len(parents) != 2
+            or not all(isinstance(parent, dict) and full_sha(parent.get("sha")) for parent in parents)
+            or parents[1]["sha"] != batch["head"] or parents[0]["sha"] in {original, batch["head"]}):
+        return None
+    affected = comparison_paths(api, parents[0]["sha"], original)
+    later = comparison_paths(api, original, candidate)
+    if affected and later and later.isdisjoint(affected | PRODUCTION_SOURCE):
+        return sorted(affected)
+    return None
+
+
+def production_run_matches(api, workflow, run, sha):
+    path = f".github/workflows/{workflow}"
+    definition = api.get_object(f"actions/workflows/{workflow}")
+    head_repo = run.get("head_repository") or {}
+    repo = run.get("repository") or {}
+    workflow_id = definition.get("id")
+    return (positive_id(workflow_id) and definition.get("path") == path and definition.get("state") == "active"
+            and run.get("workflow_id") == workflow_id and run.get("path") == path
+            and run.get("head_sha") == sha and run.get("event") == PRODUCTION_WORKFLOWS[workflow]
+            and run.get("head_branch") == "main" and head_repo.get("full_name") == api.repo
+            and repo.get("full_name") == api.repo and positive_id(run.get("id"))
+            and positive_id(run.get("run_attempt")) and run.get("status") == "completed")
+
+
+def successful_job(api, run, name):
+    jobs = list(api.collection(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs"))
+    matches = [job for job in jobs if job.get("name") == name]
+    if len(matches) == 1:
+        job = matches[0]
+        if (positive_id(job.get("id")) and job.get("run_id") == run["id"]
+                and job.get("run_attempt") == run["run_attempt"] and job.get("head_sha") == run["head_sha"]
+                and job.get("status") == "completed" and job.get("conclusion") == "success"):
+            return job
+    return None
+
+
+def production_runs(api, sha):
+    evidence = {}
+    for workflow, event in PRODUCTION_WORKFLOWS.items():
+        verify = evidence.get("verify.yml")
+        title = (f"Deploy Verify {verify['run']}/{verify['attempt']} at {sha}" if workflow == "deploy.yml" else None)
+        run = latest_run(api, workflow, event, "main", sha=sha, title=title)
+        if not run or not production_run_matches(api, workflow, run, sha) or run.get("conclusion") != "success":
+            return None
+        pointer = evidence[workflow] = {"run": run["id"], "attempt": run["run_attempt"]}
+        if workflow == "verify.yml":
+            publish = successful_job(api, run, "publish")
+            if publish is None:
+                return None
+            pointer["job"] = publish["id"]
+        elif workflow == "deploy.yml":
+            deploy = successful_job(api, run, "deploy")
+            steps = deploy.get("steps") if deploy else None
+            if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+                return None
+            promotion = [step for step in steps if step.get("name") in PROMOTION_STEPS]
+            if (len(promotion) != len(PROMOTION_STEPS) or {step["name"] for step in promotion} != PROMOTION_STEPS
+                    or not all(step.get("status") == "completed" and step.get("conclusion") == "success"
+                               for step in promotion)):
+                return None
+            pointer.update(job=deploy["id"], completed_at=deploy.get("completed_at"))
+    return evidence
+
+
+def github_time(value):
+    if not isinstance(value, str):
+        raise InvalidRequest("missing timestamp in deployment proof")
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise InvalidRequest("invalid timestamp in deployment proof") from exc
+    if timestamp.utcoffset() is None:
+        raise InvalidRequest("deployment proof timestamp has no timezone")
+    return timestamp
+
+
+def newest_production_record(api, path):
+    records = api.get(path)
+    if not isinstance(records, list) or len(records) > 1 or (records and not isinstance(records[0], dict)):
+        raise InvalidRequest("ambiguous production deployment record")
+    return records[0] if records else {}
+
+
+def production_deployment(public, sha, merged_at, deploy):
+    deployment = newest_production_record(public, "deployments?environment=production&per_page=1")
+    number = deployment.get("id")
+    if (not positive_id(number) or deployment.get("environment") != "production"
+            or deployment.get("task") != "deploy" or deployment.get("ref") != "main" or deployment.get("sha") != sha):
+        return None
+    status = newest_production_record(public, f"deployments/{number}/statuses?per_page=1")
+    url = f"https://github.com/{NUREVOLUTION}/actions/runs/{deploy['run']}/job/{deploy['job']}"
+    if (not positive_id(status.get("id")) or status.get("environment") != "production"
+            or status.get("state") != "success" or status.get("log_url") != url
+            or not (github_time(merged_at) < github_time(deployment.get("created_at"))
+                    <= github_time(deploy["completed_at"]) <= github_time(status.get("created_at")))):
+        return None
+    return {"environment": "production", "deployment": number, "status": status["id"]}
+
+
+def production_is_running(sha):
+    request = Request("https://nurevolution.net/api/health", headers={
+        "Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "codercom-templates-dependabot/1.0",
+    })
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=operation_timeout(8)) as response:
+            directives = {part.strip().lower() for part in response.headers.get("Cache-Control", "").split(",")}
+            if response.status != 200 or "no-store" not in directives:
+                return False
+            data = bytearray()
+            while len(data) <= 4096:
+                operation_timeout(8)
+                chunk = response.read1(4097 - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+        health = github_json(data) if len(data) <= 4096 else None
+    except HTTPError as exc:
+        exc.close()
+        return False
+    except (OSError, HTTPException, GitHubError):
+        return False
+    return isinstance(health, dict) and health.get("healthy") is True and health.get("release") == sha
+
+
+def production_repair(api, batch, observed=None):
+    repair = dict(batch, branch=f"deps/repair-{batch['id']}")
+    number = batch.get("followup_pr")
+    listed = None
+    if number is None:
+        listed = find_pr(api, repair)
+        if listed is None:
+            return {"pr": None}
+        number = listed["number"]
+    if not positive_id(number):
+        raise InvalidRequest("invalid production repair PR number")
+    pr = observed if observed is not None else api.get_object(f"pulls/{number}")
+    head = (pr.get("head") or {}).get("sha")
+    if (pr.get("number") != number or not tracked_pr(api, repair, pr)
+            or pr.get("state") not in {"open", "closed"} or not full_sha(head)
+            or (listed is not None and listed["head"].get("sha") != head)):
+        raise InvalidRequest("production repair PR changed or needs reconciliation")
+    if pr.get("merged") is True:
+        sha = pr.get("merge_commit_sha")
+        if listed is None or pr["state"] != "closed" or not full_sha(sha) or sha == batch["merge_sha"]:
+            raise InvalidRequest("production repair merge needs reconciliation")
+        github_time(pr.get("merged_at"))
+    elif pr.get("merged") is not False or pr.get("merged_at") is not None:
+        raise InvalidRequest("production repair merge state is unconfirmed")
+    return {"pr": number, "head": head, "state": pr["state"]}
+
+
+def legacy_production_failure(api, sha, run_id, attempt):
+    run = api.get_object(f"actions/runs/{run_id}/attempts/{attempt}")
+    workflow = next((name for name in PRODUCTION_WORKFLOWS if run.get("path") == f".github/workflows/{name}"), None)
+    if (workflow is None or run.get("id") != run_id or run.get("run_attempt") != attempt
+            or run.get("conclusion") not in CI_FAILURE or not production_run_matches(api, workflow, run, sha)):
+        return False
+    if workflow != "deploy.yml":
+        return True
+    title = run.get("display_title")
+    lineage = re.fullmatch(rf"Deploy Verify ([1-9][0-9]*)/([1-9][0-9]*) at {sha}", title or "")
+    if lineage is None:
+        return False
+    verify_id, verify_attempt = map(int, lineage.groups())
+    verify = api.get_object(f"actions/runs/{verify_id}/attempts/{verify_attempt}")
+    return (verify.get("id") == verify_id and verify.get("run_attempt") == verify_attempt
+            and verify.get("conclusion") == "success" and production_run_matches(api, "verify.yml", verify, sha))
+
+
+def production_information_keys(batch):
+    head = batch["head"]
+    return {"start", "merged", "conflict", f"review-{head}", f"pr-{head}", f"extra-checks-{head}",
+            f"merge-blocked-{head}"}
+
+
+def stale_repair_provenance(batch, head):
+    return {"kind": "stale_repair", "batch": batch["id"], "merge_sha": batch["merge_sha"], "repair_head": head}
+
+
+def production_notices(api, batch, repair):
+    obsolete, retained = [], []
+    for key, entry in batch["notices"].items():
+        if entry["state"] == "sent":
+            continue
+        if entry["state"] != "pending":
+            raise InvalidRequest("production notice delivery is unconfirmed")
+        provenance = entry.get("provenance")
+        failure = re.fullmatch(r"run-([1-9][0-9]*)-([1-9][0-9]*)", key)
+        if failure:
+            run, attempt = map(int, failure.groups())
+            expected = {"kind": "postmerge_failure", "merge_sha": batch["merge_sha"], "run": run, "attempt": attempt}
+            typed_failure = (isinstance(provenance, dict) and provenance == expected
+                             and positive_id(provenance.get("run")) and positive_id(provenance.get("attempt")))
+            if typed_failure or (provenance is None and legacy_production_failure(api, batch["merge_sha"], run, attempt)):
+                obsolete.append(key)
+                continue
+        if repair["pr"] is not None and key == f"followup-ready-{repair['pr']}":
+            if provenance is None or provenance == {"kind": "tracked_repair", "pr": repair["pr"]}:
+                obsolete.append(key)
+                continue
+        if key.startswith("stale-repair-"):
+            head = key.removeprefix("stale-repair-")
+            if full_sha(head) and provenance == stale_repair_provenance(batch, head):
+                obsolete.append(key)
+                continue
+        if provenance is None and key in production_information_keys(batch):
+            retained.append(key)
+            continue
+        raise InvalidRequest("pending notice scope is unconfirmed")
+    return obsolete, retained
+
+
+def production_thread(app, batch, worktree):
+    thread_id = batch.get("thread")
+    if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
+        raise InvalidRequest("production batch thread is unconfirmed")
+    thread = thread_history(app, thread_id)
+    if (thread.get("id") != thread_id or thread.get("cwd") != str(worktree)
+            or not isinstance(thread.get("turns"), list)
+            or not all(isinstance(turn, dict) and turn.get("status") in {
+                "completed", "interrupted", "failed", "inProgress",
+            } for turn in thread["turns"])):
+        raise InvalidRequest("production batch thread history is unconfirmed")
+    return thread["turns"]
+
+
+def reconcile_production(db, api, app, batch, worktree, now, observed_repair):
+    """Return true to withhold ordinary repair work and immediate notice delivery."""
+    try:
+        candidate = production_tip(api)
+        preserved = preserved_batch_paths(api, batch, candidate)
+        if not preserved or not (runs := production_runs(api, candidate)):
+            return False
+        public = GitHub(NUREVOLUTION)
+        deployment = production_deployment(public, candidate, batch["merged_at"], runs["deploy.yml"])
+        if not deployment or not production_is_running(candidate):
+            return False
+        repair = production_repair(api, batch, observed_repair)
+        if batch.get("followup_pr") is None and repair["pr"] is not None:
+            # Persist the recovered PR number and check its merge through the ordinary path on restart.
+            batch["followup_pr"] = repair["pr"]
+            return True
+        if batch.get("creating_thread") and not batch.get("thread"):
+            thread_id = app.find_thread(worktree)
+            if thread_id:
+                production_thread(app, dict(batch, thread=thread_id), worktree)
+                batch["thread"] = thread_id
+                return True
+        turns = production_thread(app, batch, worktree)
+        reconciled = False
+        for entry in batch["notices"].values():
+            if entry["state"] == "sending" and entry.get("prompt") and turn_matching_prompt(turns, entry["prompt"]):
+                entry["state"] = "sent"
+                reconciled = True
+        if reconciled:
+            return True
+        obsolete, retained = production_notices(api, batch, repair)
+        if (live_turn(turns) or production_runs(api, candidate) != runs
+                or production_deployment(public, candidate, batch["merged_at"], runs["deploy.yml"]) != deployment
+                or production_repair(api, batch) != repair or not production_is_running(candidate)
+                or production_tip(api) != candidate or live_turn(production_thread(app, batch, worktree))):
+            raise InvalidRequest("production proof or task state changed")
+    except (*POLL_ERRORS, AttributeError, KeyError, TypeError) as exc:
+        reason = str(exc) if isinstance(exc, InvalidRequest) else error_reason(exc)
+        batch["blocked"] = f"production reconciliation: {reason}"
+        log("dependabot_supersession_held", repo=api.repo, batch=batch["id"], reason=reason)
+        return True
+
+    decision = deepcopy(batch)
+    decision.pop("blocked", None)
+    decision.update(phase="superseded", superseding_deployment={
+        "sha": candidate, "preserved_paths": preserved, "workflows": runs, **deployment,
+        "repair": repair, "observed_at": now, "suppressed_notices": obsolete, "retained_pending_notices": retained,
+    })
+    for key in obsolete:
+        decision["notices"][key].update(state="sent", delivery="suppressed_by_superseding_deployment")
+    save(db, decision)
+    batch.update(decision)
+    batch.pop("blocked", None)
+    log("dependabot_superseded_by_deployment", repo=api.repo, batch=batch["id"], sha=candidate,
+        deployment=deployment["deployment"])
+    return True
+
+
 def observe_followup_merge(api, batch, now):
     number = batch.get("followup_pr")
     if not number:
@@ -871,7 +1226,7 @@ def observe_followup_merge(api, batch, now):
     if pr.get("number") != number or not tracked_pr(api, repair, pr):
         raise InvalidRequest("stored follow-up PR no longer matches the batch")
     if pr.get("merged") is not True:
-        return
+        return pr
     sha, merged_at = pr.get("merge_commit_sha"), pr.get("merged_at")
     if (pr.get("state") != "closed" or not full_sha(sha) or sha == batch["merge_sha"]
             or not isinstance(merged_at, str) or not merged_at):
@@ -901,7 +1256,8 @@ def followup_head(api, batch, branch, worktree):
     if repair.returncode or not full_sha(head) or head == target:
         return None
     if git(worktree, "merge-base", "--is-ancestor", target, head, check=False).returncode:
-        notice(batch, f"stale-repair-{head}", "Main moved. Update the local follow-up branch before publication.")
+        notice(batch, f"stale-repair-{head}", "Main moved. Update the local follow-up branch before publication.",
+               provenance=stale_repair_provenance(batch, head))
         return None
     return head
 
@@ -955,7 +1311,8 @@ def review_followup(api, batch, worktree):
     if pr.get("draft") is True:
         mark_ready_for_review(api, pr)
     batch.update(followup_pr=pr["number"], followup_ready=True)
-    notice(batch, f"followup-ready-{pr['number']}", f"Follow-up PR {pr_link(api, pr['number'])} is ready for review.")
+    notice(batch, f"followup-ready-{pr['number']}", f"Follow-up PR {pr_link(api, pr['number'])} is ready for review.",
+           provenance={"kind": "tracked_repair", "pr": pr["number"]})
     log("dependabot_followup_pr", repo=api.repo, batch=batch["id"], pr=pr["number"])
 
 
@@ -1027,13 +1384,24 @@ def advance_direct(db, api, batch, worktree, now, task_busy):
     merge_checked_pr(api, batch, pr, worktree, now, task_busy=batch["notices"]["start"]["state"] != "sent")
 
 
-def advance(db, api, batch, worktree, now, *, task_busy=False):
+def advance(db, api, batch, worktree, now, *, task_busy=False, app=None):
     if batch["phase"] == "monitoring":
         if not batch.get("merge_fetched"):
             git(worktree, "fetch", "--no-tags", f"https://github.com/{api.repo}.git", batch["merge_sha"], token=api.token)
             batch["merge_fetched"] = True
-        observe_followup_merge(api, batch, now)
+        try:
+            observed_repair = observe_followup_merge(api, batch, now)
+        except InvalidRequest:
+            if app is None or api.repo != NUREVOLUTION or not batch.get("postmerge_failure"):
+                raise
+            batch["blocked"] = "production reconciliation: stored repair identity is unconfirmed"
+            log("dependabot_supersession_held", repo=api.repo, batch=batch["id"], reason=batch["blocked"])
+            return True
         healthy = monitor(api, batch, worktree, now)
+        if (not healthy and app is not None and api.repo == NUREVOLUTION and batch.get("postmerge_failure")
+                and not batch.get("followup_merge_sha")
+                and reconcile_production(db, api, app, batch, worktree, now, observed_repair)):
+            return True
         if not task_busy and not batch.get("ci_pauses"):
             review_followup(api, batch, worktree)
         if healthy and not (task_busy and batch.get("postmerge_failure")):
@@ -1172,12 +1540,61 @@ def notice_start(app, method, params, record, api, batch):
     return True, result
 
 
+def deliver_superseded_notice(db, app, api, batch, worktree, key, entry):
+    if not batch.get("thread"):
+        return
+    try:
+        turns = production_thread(app, batch, worktree)
+    except (*POLL_ERRORS, AttributeError, KeyError, TypeError):
+        return
+    if entry["state"] == "sending":
+        if entry.get("prompt") and turn_matching_prompt(turns, entry["prompt"]):
+            entry["state"] = "sent"
+            save(db, batch)
+        return
+    if entry["state"] != "pending" or live_turn(turns):
+        return
+    thread_id = batch["thread"]
+    if thread_id not in app.call("thread/loaded/list", {})["data"]:
+        return
+    archived = app.call("thread/list", {"cwd": str(worktree), "archived": True, "limit": 100})["data"]
+    if any(thread["id"] == thread_id for thread in archived):
+        return
+    operation_timeout(20)
+    prompt = (f"Informational update for superseded Dependabot batch {batch['id']} / {key} in {api.repo}. "
+              f"Production is running the verified release {batch['superseding_deployment']['sha']}. "
+              "Acknowledge receipt only. Do not investigate, repair, publish, or change anything.")
+    entry.update(state="sending", prompt=prompt)
+    save(db, batch)
+    accepted, _ = notice_start(app, "turn/start", {
+        "threadId": thread_id, "model": MODEL, "approvalPolicy": "never",
+        "sandboxPolicy": {"type": "readOnly"},
+        "input": [{"type": "text", "text": prompt}],
+    }, entry, api, batch)
+    entry["state"] = "sent" if accepted else "pending"
+    save(db, batch)
+
+
 def deliver_notice(db, app, api, batch, worktree):
-    pending = next(((key, entry) for key, entry in batch["notices"].items() if entry["state"] != "sent"), None)
+    superseded = batch["phase"] == "superseded" and "superseding_deployment" in batch
+    retained = None
+    if superseded:
+        evidence = batch["superseding_deployment"]
+        if not isinstance(evidence, dict) or not full_sha(evidence.get("sha")):
+            return
+        retained = evidence.get("retained_pending_notices")
+        if (not isinstance(retained, list) or not all(isinstance(key, str) for key in retained)
+                or not set(retained).issubset(production_information_keys(batch))):
+            return
+    pending = next(((key, entry) for key, entry in batch["notices"].items()
+                    if entry["state"] != "sent" and (retained is None or key in retained)), None)
     if pending is None or not (worktree / ".git").is_dir():
         return
     key, entry = pending
     if max(batch.get("retry_at", 0), entry.get("retry_at", 0)) > time.time():
+        return
+    if superseded:
+        deliver_superseded_notice(db, app, api, batch, worktree, key, entry)
         return
     config = {
         "cwd": str(worktree), "model": MODEL, "sandbox": "workspace-write", "approvalPolicy": "never",
@@ -1297,6 +1714,14 @@ def cleanup_batch(db, api, app, batch, worktree, state, now):
         log("dependabot_batch_cleaned", repo=api.repo, batch=batch["id"])
 
 
+def retire_ci_notices(batch):
+    for key, entry in batch["notices"].items():
+        if entry["state"] == "pending" and key.startswith((
+            "missing-pull_request-", "missing-push-", "missing-deploy-", "missing-publish-",
+        )):
+            entry.update(state="sent", delivery="superseded_ci_availability")
+
+
 def service_repo(api, socket, state, now, *, coordinate_alerts=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "poll.lock").open("a") as lock:
@@ -1327,15 +1752,15 @@ def service_repo(api, socket, state, now, *, coordinate_alerts=False):
             with app_server(socket) as app:
                 if active is not None:
                     worktree = batch_checkout(api.repo, active)
-                    for key, entry in active["notices"].items():
-                        if (entry["state"] == "pending" and key.startswith(
-                                ("missing-pull_request-", "missing-push-", "missing-deploy-", "missing-publish-"))):
-                            entry.update(state="sent", delivery="superseded_ci_availability")
+                    production_monitor = api.repo == NUREVOLUTION and active["phase"] == "monitoring"
+                    if not production_monitor:
+                        retire_ci_notices(active)
                     busy = (active.get("creating_thread") and not active.get("thread")) or live_turn(
                         started_turns(db, app, active))
                     api_failed = False
+                    hold_notice = False
                     try:
-                        advance(db, api, active, worktree, now, task_busy=bool(busy))
+                        hold_notice = advance(db, api, active, worktree, now, task_busy=bool(busy), app=app)
                     except (GitHubError, InvalidRequest, subprocess.SubprocessError) as exc:
                         reason = str(exc) if isinstance(exc, (GitHubError, InvalidRequest)) else "Git command failed"
                         status = exc.status if isinstance(exc, GitHubError) else None
@@ -1346,10 +1771,16 @@ def service_repo(api, socket, state, now, *, coordinate_alerts=False):
                             notice(active, f"controller-{active['phase']}-{type(exc).__name__}-{status}",
                                    f"The batch is blocked in {active['phase']}. Check Coder script logs and the local checkout.")
                     else:
-                        active.pop("blocked", None)
+                        if not hold_notice:
+                            active.pop("blocked", None)
                     finally:
-                        save(db, active)
-                    if not api_failed and (active["phase"] in TERMINAL or not active.get("ci_pauses")):
+                        # Production supersession saves the terminal row itself, with its notice dispositions.
+                        if active["phase"] != "superseded" or "superseding_deployment" not in active:
+                            if production_monitor and not hold_notice:
+                                retire_ci_notices(active)
+                            save(db, active)
+                    if (not api_failed and (active["phase"] in TERMINAL
+                            or (not hold_notice and not active.get("ci_pauses")))):
                         deliver_notice(db, app, api, active, worktree)
                 for batch in backlog[:1]:
                     deliver_notice(db, app, api, batch, batch_checkout(api.repo, batch))
