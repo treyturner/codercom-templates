@@ -116,6 +116,29 @@ class BuildDenialTests(unittest.TestCase):
                 self.commit(new, version, lock=lock)
                 self.assertFalse(self.eligible())
 
+    def test_lockfile_package_and_snapshot_records_must_be_mappings(self):
+        changed = WORKSPACE.replace(OLD, NEW)
+        for version in (OLD, NEW):
+            key = f"core-js@{version}"
+            for field in ("packages", "snapshots"):
+                for value in (key, [key], None):
+                    for replace_entry in (False, True):
+                        with self.subTest(version=version, field=field, value=value, entry=replace_entry):
+                            docs = list(yaml.safe_load_all(lockfile("core-js", version)))
+                            if replace_entry:
+                                docs[-1][field][key] = value
+                            else:
+                                docs[-1][field] = value
+                            malformed = yaml.safe_dump_all(docs)
+                            dep.git(self.worktree, "checkout", "--detach", self.base)
+                            if version == OLD:
+                                base = self.commit(WORKSPACE, OLD, lock=malformed)
+                                self.commit(changed, NEW)
+                            else:
+                                base = self.base
+                                self.commit(changed, NEW, lock=malformed)
+                            self.assertFalse(self.eligible(base))
+
     def test_denial_keys_cannot_trade_locations_in_the_mapping(self):
         extra = "  extra@1.0.0: false\n  # Another entry\n  extra@: false\n"
         base = self.commit(WORKSPACE.replace("allowBuilds:\n", "allowBuilds:\n" + extra), OLD)

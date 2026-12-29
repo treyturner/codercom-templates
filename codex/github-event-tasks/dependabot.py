@@ -400,7 +400,12 @@ def pnpm_denial_shape(text):
 def pnpm_root_pins_match(manifest, lock, pins):
     package = json.loads(manifest, object_pairs_hook=unique)
     docs = list(yaml.load_all(lock, Loader=PnpmPolicyLoader))
-    if not docs or any(doc["lockfileVersion"] != "9.0" or doc["importers"].keys() != {"."} for doc in docs):
+    if not docs or any(
+        not isinstance(doc, dict) or doc.get("lockfileVersion") != "9.0"
+        or doc["importers"].keys() != {"."}
+        or not all(isinstance(doc.get(field), dict) for field in ("packages", "snapshots"))
+        for doc in docs
+    ):
         return False
     for name, version, other_version in pins:
         sections = [section for section in DEPENDENCIES if name in package.get(section, {})]
@@ -415,11 +420,13 @@ def pnpm_root_pins_match(manifest, lock, pins):
         if section != sections[0] or entry != {"specifier": version, "version": version}:
             return False
         exact, other = f"{name}@{version}", f"{name}@{other_version}"
-        if (exact not in doc["snapshots"] or exact not in doc["packages"]
+        locked_package = doc["packages"].get(exact)
+        if (not isinstance(locked_package, dict) or not isinstance(doc["snapshots"].get(exact), dict)
                 or sum(exact in item["packages"] for item in docs) != 1):
             return False
-        resolution = doc["packages"][exact]["resolution"]
-        if (set(resolution) != {"integrity"} or not isinstance(resolution["integrity"], str)
+        resolution = locked_package.get("resolution")
+        if (not isinstance(resolution, dict) or set(resolution) != {"integrity"}
+                or not isinstance(resolution["integrity"], str)
                 or not resolution["integrity"]):
             return False
         if any(key.split("(", 1)[0] == other
