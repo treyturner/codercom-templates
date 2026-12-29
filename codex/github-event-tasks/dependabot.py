@@ -1060,18 +1060,28 @@ def production_is_running(sha):
 def production_repair(api, batch, observed=None):
     repair = dict(batch, branch=f"deps/repair-{batch['id']}")
     number = batch.get("followup_pr")
+    listed = None
     if number is None:
-        if find_pr(api, repair) is not None:
-            raise InvalidRequest("unconfirmed production repair PR")
-        return {"pr": None}
+        listed = find_pr(api, repair)
+        if listed is None:
+            return {"pr": None}
+        number = listed["number"]
     if not positive_id(number):
         raise InvalidRequest("invalid production repair PR number")
     pr = observed if observed is not None else api.get_object(f"pulls/{number}")
+    head = (pr.get("head") or {}).get("sha")
     if (pr.get("number") != number or not tracked_pr(api, repair, pr)
-            or pr.get("state") not in {"open", "closed"} or pr.get("merged") is not False
-            or not full_sha(pr["head"].get("sha"))):
+            or pr.get("state") not in {"open", "closed"} or not full_sha(head)
+            or (listed is not None and listed["head"].get("sha") != head)):
         raise InvalidRequest("production repair PR changed or needs reconciliation")
-    return {"pr": number, "head": pr["head"]["sha"], "state": pr["state"]}
+    if pr.get("merged") is True:
+        sha = pr.get("merge_commit_sha")
+        if listed is None or pr["state"] != "closed" or not full_sha(sha) or sha == batch["merge_sha"]:
+            raise InvalidRequest("production repair merge needs reconciliation")
+        github_time(pr.get("merged_at"))
+    elif pr.get("merged") is not False or pr.get("merged_at") is not None:
+        raise InvalidRequest("production repair merge state is unconfirmed")
+    return {"pr": number, "head": head, "state": pr["state"]}
 
 
 def legacy_production_failure(api, sha, run_id, attempt):
@@ -1098,6 +1108,10 @@ def production_information_keys(batch):
             f"merge-blocked-{head}"}
 
 
+def stale_repair_provenance(batch, head):
+    return {"kind": "stale_repair", "batch": batch["id"], "merge_sha": batch["merge_sha"], "repair_head": head}
+
+
 def production_notices(api, batch, repair):
     obsolete, retained = [], []
     for key, entry in batch["notices"].items():
@@ -1117,6 +1131,11 @@ def production_notices(api, batch, repair):
                 continue
         if repair["pr"] is not None and key == f"followup-ready-{repair['pr']}":
             if provenance is None or provenance == {"kind": "tracked_repair", "pr": repair["pr"]}:
+                obsolete.append(key)
+                continue
+        if key.startswith("stale-repair-"):
+            head = key.removeprefix("stale-repair-")
+            if full_sha(head) and provenance == stale_repair_provenance(batch, head):
                 obsolete.append(key)
                 continue
         if provenance is None and key in production_information_keys(batch):
@@ -1152,6 +1171,10 @@ def reconcile_production(db, api, app, batch, worktree, now, observed_repair):
         if not deployment or not production_is_running(candidate):
             return False
         repair = production_repair(api, batch, observed_repair)
+        if batch.get("followup_pr") is None and repair["pr"] is not None:
+            # Persist the recovered PR number and check its merge through the ordinary path on restart.
+            batch["followup_pr"] = repair["pr"]
+            return True
         if batch.get("creating_thread") and not batch.get("thread"):
             thread_id = app.find_thread(worktree)
             if thread_id:
@@ -1233,7 +1256,8 @@ def followup_head(api, batch, branch, worktree):
     if repair.returncode or not full_sha(head) or head == target:
         return None
     if git(worktree, "merge-base", "--is-ancestor", target, head, check=False).returncode:
-        notice(batch, f"stale-repair-{head}", "Main moved. Update the local follow-up branch before publication.")
+        notice(batch, f"stale-repair-{head}", "Main moved. Update the local follow-up branch before publication.",
+               provenance=stale_repair_provenance(batch, head))
         return None
     return head
 

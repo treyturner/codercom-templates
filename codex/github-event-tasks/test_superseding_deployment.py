@@ -226,6 +226,215 @@ class ProductionReconciliationTests(unittest.TestCase):
         with patch.object(dep, "review_followup", self.review):
             dep.service_repo(self.api, self.state / "fixture.sock", self.state, now, coordinate_alerts=alerts_enabled)
 
+    def prepare_unsaved_repair(self, *, stale=False):
+        del self.batch["followup_pr"], self.batch["followup_ready"], self.batch["notices"][REPAIR_READY]
+        self.save_batch()
+        self.statuses[0]["state"] = "pending"
+        repair = self.pulls.pop(116)
+        branch = repair["head"]["ref"]
+        git = dep.git
+        git(self.worktree, "init", "-b", "main")
+        (self.worktree / "source.txt").write_text("base\n")
+        git(self.worktree, "add", ".")
+        git(self.worktree, "commit", "-m", "Original base")
+        target = dep.git_head(self.worktree)
+        git(self.worktree, "switch", "-c", branch)
+        (self.worktree / "source.txt").write_text("repair\n")
+        git(self.worktree, "commit", "-am", "Repair local failure")
+        repair["head"]["sha"] = dep.git_head(self.worktree)
+        if stale:
+            git(self.worktree, "switch", "main")
+            (self.worktree / "source.txt").write_text("maintainer update\n")
+            git(self.worktree, "commit", "-am", "Advance main independently")
+            target = dep.git_head(self.worktree)
+            git(self.worktree, "switch", branch)
+
+        def simulate_git(worktree, command, *args, **kwargs):
+            if command == "fetch":
+                return git(worktree, "update-ref", "refs/remotes/batch-target/main", target)
+            if command == "push":
+                return Mock(returncode=0)
+            return git(worktree, command, *args, **kwargs)
+
+        return repair, simulate_git
+
+    def assert_next_batch_admitted_once(self, now):
+        with (patch.object(dep, "checkout", return_value=False), patch.object(dep, "cleanup_batch") as cleanup):
+            dep.service_repo(self.api, None, self.state, now)
+            dep.service_repo(self.api, None, self.state, now + dep.SETTLE - 1)
+            self.assertEqual(len(self.stored()), 1)
+            dep.service_repo(self.api, None, self.state, now + dep.SETTLE)
+            dep.service_repo(self.api, None, self.state, now + dep.SETTLE + 1)
+            if self.stored()[0]["phase"] == "superseded":
+                cleanup.assert_not_called()
+        _, frozen = self.stored()
+        self.assertEqual(frozen["sources"], [{"number": 115, "sha": NEXT}])
+        self.assertEqual(frozen["phase"], "staging")
+
+    def test_lost_repair_creation_reply_reconciles_open_closed_and_merged_repairs(self):
+        for outcome in ("open", "closed", "merged"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.home) as checkout:
+                self.restart_fixture()
+                self.worktree = Path(checkout)
+                repair, simulated_git = self.prepare_unsaved_repair()
+
+                def lost_reply(method, path, data):
+                    self.assertEqual((method, path), ("POST", "pulls"))
+                    self.assertEqual(data["head"], repair["head"]["ref"])
+                    self.assertIn(f"<!-- dependabot-batch:{BATCH} -->", data["body"])
+                    self.pulls[116] = deepcopy(repair)
+                    raise dep.GitHubError("connection lost after GitHub accepted the repair")
+
+                def app_call(method, params):
+                    if method == "turn/start":
+                        text = params["input"][0]["text"]
+                        self.assertTrue(f"/ followup-merged-{RELEASE}\n" in text or "/ complete\n" in text)
+                        return {"turn": {"id": "fixture"}}
+                    return self.app_call(method, params)
+
+                collection = self.api.collection.side_effect
+
+                def list_without_merge_flag(endpoint, key=None):
+                    for item in collection(endpoint, key):
+                        if item.get("number") == 116:
+                            item.pop("merged", None)
+                        yield item
+
+                self.api.collection.side_effect = list_without_merge_flag
+                self.api.write.side_effect = lost_reply
+                self.app.call.side_effect = app_call
+                with (patch.object(dep, "batch_checkout", side_effect=lambda repo, batch:
+                                   self.worktree if batch["id"] == BATCH else self.home / batch["id"]),
+                      patch.object(dep, "git", side_effect=simulated_git) as git):
+                    dep.service_repo(self.api, None, self.state, 1000)
+                    self.assertNotIn("followup_pr", self.stored()[0])
+                    self.api.write.assert_called_once()
+                    if outcome == "merged":
+                        self.pulls[116].update(state="closed", merged=True, merge_commit_sha=RELEASE,
+                                               merged_at="2026-12-29T08:45:00Z")
+                    else:
+                        self.pulls[116]["state"] = outcome
+                    self.statuses[0]["state"] = "success"
+                    self.api.get_object.reset_mock()
+
+                    dep.service_repo(self.api, None, self.state, 1001)
+                    adopted = self.stored()[0]
+                    self.api.get_object.assert_any_call("pulls/116")
+                    self.assertEqual(adopted["followup_pr"], 116)
+                    self.assertEqual(adopted["phase"], "monitoring")
+                    self.assertNotIn("superseding_deployment", adopted)
+
+                    dep.service_repo(self.api, None, self.state, 1002)
+                    resolved = self.stored()[0]
+                    if outcome == "merged":
+                        self.assertEqual(resolved["phase"], "complete")
+                        self.assertEqual(resolved["followup_merge_sha"], RELEASE)
+                        self.assertNotIn("superseding_deployment", resolved)
+                    else:
+                        self.assertEqual(resolved["phase"], "superseded")
+                        self.assertEqual(resolved["superseding_deployment"]["repair"],
+                                         {"pr": 116, "head": repair["head"]["sha"], "state": outcome})
+                    self.assert_next_batch_admitted_once(1003)
+                    self.api.write.assert_called_once()
+                    self.assertEqual(sum(call.args[1] == "push" for call in git.call_args_list), 1)
+                    self.assertEqual(self.pulls[116]["state"], "closed" if outcome == "merged" else outcome)
+
+    def test_stale_repair_overload_then_green_deployment_suppresses_once_after_restart(self):
+        repair, simulated_git = self.prepare_unsaved_repair(stale=True)
+        head = repair["head"]["sha"]
+        key = f"stale-repair-{head}"
+        starts = []
+
+        def app_call(method, params):
+            if method == "turn/start":
+                starts.append(params)
+                if len(starts) == 1:
+                    raise dep.RpcError("fixture overload", code=dep.APP_OVERLOADED)
+            return self.app_call(method, params)
+
+        self.app.call.side_effect = app_call
+        with patch.object(dep, "git", side_effect=simulated_git) as git:
+            dep.service_repo(self.api, None, self.state, 1000)
+            rejected = self.stored()[0]["notices"][key]
+            self.assertEqual(rejected["state"], "pending")
+            self.assertEqual(rejected["start_rejections"], 1)
+            self.assertEqual(len(starts), 1)
+            self.statuses[0]["state"] = "success"
+            dep.service_repo(self.api, None, self.state, 1001)
+            self.assertEqual(self.stored()[0]["phase"], "superseded")
+            self.assert_suppressed(key, rejected)
+            self.assertEqual(rejected["provenance"],
+                             {"kind": "stale_repair", "batch": BATCH, "merge_sha": MERGE, "repair_head": head})
+            with patch.object(dep.time, "time", return_value=rejected["retry_at"] + 1):
+                self.assert_next_batch_admitted_once(1002)
+            self.assert_suppressed(key, rejected)
+            self.assertEqual(self.stored()[0]["superseding_deployment"]["suppressed_notices"], [key])
+            self.assertEqual(len(starts), 1)
+            self.api.write.assert_not_called()
+            self.writer.assert_not_called()
+            self.assertFalse(any(call.args[1] == "push" for call in git.call_args_list))
+
+    def test_discovered_repair_with_ambiguous_or_mismatched_identity_stays_held(self):
+        for scenario in ("duplicate", "wrong number", "wrong head", "wrong marker", "wrong repository",
+                         "unknown merge state", "invalid merged SHA"):
+            with self.subTest(scenario=scenario):
+                self.restart_fixture()
+                del self.batch["followup_pr"], self.batch["followup_ready"]
+                self.save_batch()
+                if scenario == "duplicate":
+                    self.pulls[117] = dict(self.pulls[116], number=117)
+
+                def full_detail(endpoint=""):
+                    data = self.api_object(endpoint)
+                    if endpoint == "pulls/116":
+                        if scenario == "wrong number":
+                            data["number"] = 117
+                        elif scenario == "wrong head":
+                            data["head"]["sha"] = NEXT
+                        elif scenario == "wrong marker":
+                            data["body"] = "<!-- dependabot-batch:different -->"
+                        elif scenario == "wrong repository":
+                            data["head"]["repo"]["full_name"] = "unrelated/fork"
+                        elif scenario == "unknown merge state":
+                            data.pop("merged")
+                        elif scenario == "invalid merged SHA":
+                            data.update(state="closed", merged=True, merge_commit_sha=MERGE, merged_at=MERGED_AT)
+                    return data
+
+                self.api.get_object.side_effect = full_detail
+                for now in (1000, 1001):
+                    self.poll(now)
+                    record = self.stored()[0]
+                    self.assertEqual(record["phase"], "monitoring")
+                    self.assertNotIn("followup_pr", record)
+                    self.assertNotIn("superseding_deployment", record)
+                self.review.assert_not_called()
+                self.assert_no_remote_changes()
+
+    def test_unproven_or_ambiguous_stale_repair_notice_stays_held(self):
+        key = f"stale-repair-{REPAIR}"
+        provenance = {"kind": "stale_repair", "batch": BATCH, "merge_sha": MERGE, "repair_head": REPAIR}
+        cases = [
+            pending(),
+            pending(provenance=dict(provenance, batch="another-batch")),
+            pending(provenance=dict(provenance, merge_sha=NEXT)),
+            pending(provenance=dict(provenance, repair_head=NEXT)),
+            pending(state="sending", prompt="lost response", provenance=provenance),
+        ]
+        for entry in cases:
+            with self.subTest(entry=entry):
+                self.restart_fixture()
+                self.batch["notices"][key] = entry
+                self.save_batch()
+                for now in (1000, 1001):
+                    self.poll(now)
+                    record = self.stored()[0]
+                    self.assertEqual(record["phase"], "monitoring")
+                    self.assertEqual(record["notices"][key], entry)
+                self.assertEqual({c.args[0] for c in self.app.call.call_args_list}, {"thread/read"})
+                self.review.assert_not_called()
+                self.assert_no_remote_changes()
+
     def assert_no_remote_changes(self):
         self.api.write.assert_not_called()
         self.writer.assert_not_called()
@@ -560,12 +769,10 @@ class ProductionReconciliationTests(unittest.TestCase):
                 self.api.write.assert_not_called()
 
     def test_competing_repair_identity_and_ordinary_green_paths(self):
-        for scenario in ("unknown repair", "wrong tracked branch", "closed unmerged", "merged", "original green"):
+        for scenario in ("wrong tracked branch", "closed unmerged", "merged", "original green"):
             with self.subTest(scenario=scenario):
                 self.restart_fixture()
-                if scenario == "unknown repair":
-                    del self.batch["followup_pr"]
-                elif scenario == "wrong tracked branch":
+                if scenario == "wrong tracked branch":
                     self.pulls[116]["head"]["ref"] += "-elsewhere"
                 elif scenario == "closed unmerged":
                     self.pulls[116]["state"] = "closed"
