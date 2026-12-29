@@ -18,6 +18,9 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 
+import yaml
+
+from alert_graph import DEPENDENCIES, NAME, PNPM, unique
 from poll import (
     APP_OVERLOADED, CONTENTS_WRITE, DEPENDABOT_EVENT, PR_WRITE, REPO_READ, STACK_PUBLISH, STACK_READ,
     AppTransportError, GitHub, GitHubError, HOME, InvalidRequest, MODEL, POLL_ERRORS, RpcError, SHA,
@@ -61,6 +64,9 @@ LDP_TOFU_ROOTS = {
 }
 NUREVOLUTION = "treyturner/nurevolution.net"
 LOCKFILES = {"uv.lock", "package-lock.json", "pnpm-lock.yaml", "npm-shrinkwrap.json", "yarn.lock"}
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+PNPM_DENIAL = re.compile(rf"({NAME.pattern})@({SEMVER_NUMBER}\.{SEMVER_NUMBER}\.{SEMVER_NUMBER})")
+YAML_STRING = "tag:yaml.org,2002:str"
 VERSION_REF = r"(?:[0-9a-f]{40}|v?[0-9]+(?:\.[0-9]+){0,2}(?:[-+][\w.-]+)?)"
 ACTION_REF = re.compile(
     r"^([ \t]*(?:-[ \t]+)?uses:[ \t]+[\w.-]+/[\w./-]+)"
@@ -356,17 +362,109 @@ def ldp_versions_only(path, before, after):
     return False
 
 
-def routine_diff(worktree, base, repo=None):
-    paths = git(worktree, "diff", "--name-only", "--no-renames", "-z", base, "HEAD").stdout.split("\0")[:-1]
+class PnpmPolicyLoader(yaml.SafeLoader):
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        if event.anchor is not None or getattr(event, "tag", None) is not None:
+            raise InvalidRequest("pnpm policy requires literal YAML without aliases or tags")
+        node = super().compose_node(parent, index)
+        if isinstance(node, yaml.MappingNode):
+            if any(key.tag != YAML_STRING for key, _ in node.value):
+                raise InvalidRequest("pnpm policy requires string mapping keys")
+            unique((key.value, value) for key, value in node.value)
+        return node
+
+
+def pnpm_denial_shape(text):
+    root = yaml.compose(text, Loader=PnpmPolicyLoader)
+    policy = next((value for key, value in root.value if key.value == "allowBuilds"), None)
+    if not isinstance(policy, yaml.MappingNode):
+        raise InvalidRequest("pnpm policy requires an allowBuilds mapping")
+    pieces, pins, end = [], [], 0
+    for key, value in policy.value:
+        match = PNPM_DENIAL.fullmatch(key.value)
+        if not match or value.tag != "tag:yaml.org,2002:bool" or value.value != "false":
+            continue
+        raw = text[key.start_mark.index:key.end_mark.index]
+        if raw not in (key.value, f"'{key.value}'", f'"{key.value}"'):
+            raise InvalidRequest("pnpm denial key requires a literal package and version")
+        start = key.start_mark.index + match.start(2) + (raw != key.value)
+        pieces.append(text[end:start])
+        pins.append(match.groups())
+        end = start + len(match[2])
+    # Keep the surrounding chunks separate to bind every replacement to its
+    # original location, even if another key resembles a versionless pin.
+    return (*pieces, text[end:]), pins
+
+
+def pnpm_root_pins_match(manifest, lock, pins):
+    package = json.loads(manifest, object_pairs_hook=unique)
+    docs = list(yaml.load_all(lock, Loader=PnpmPolicyLoader))
+    if not docs or any(doc["lockfileVersion"] != "9.0" or doc["importers"].keys() != {"."} for doc in docs):
+        return False
+    for name, version, other_version in pins:
+        sections = [section for section in DEPENDENCIES if name in package.get(section, {})]
+        if len(sections) != 1 or package[sections[0]][name] != version:
+            return False
+        matches = [(doc, section, doc["importers"]["."][section][name])
+                   for doc in docs for section in DEPENDENCIES
+                   if name in doc["importers"]["."].get(section, {})]
+        if len(matches) != 1:
+            return False
+        doc, section, entry = matches[0]
+        if section != sections[0] or entry != {"specifier": version, "version": version}:
+            return False
+        exact, other = f"{name}@{version}", f"{name}@{other_version}"
+        if (exact not in doc["snapshots"] or exact not in doc["packages"]
+                or sum(exact in item["packages"] for item in docs) != 1):
+            return False
+        resolution = doc["packages"][exact]["resolution"]
+        if (set(resolution) != {"integrity"} or not isinstance(resolution["integrity"], str)
+                or not resolution["integrity"]):
+            return False
+        if any(key.split("(", 1)[0] == other
+               for doc in docs for field in ("packages", "snapshots") for key in doc[field]):
+            return False
+    return True
+
+
+def pnpm_denial_versions_only(worktree, base, head, before, after):
+    if "\ufffd" in before or "\ufffd" in after:
+        return False
+    try:
+        old_shape, old_pins = pnpm_denial_shape(before)
+        new_shape, new_pins = pnpm_denial_shape(after)
+        if old_shape != new_shape or len(old_pins) != len(new_pins):
+            return False
+        changes = [(name, old_version, new_version)
+                   for (name, old_version), (new_name, new_version) in zip(old_pins, new_pins)
+                   if name == new_name and old_version != new_version]
+        if not changes:
+            return False
+        # Absence on the opposite side avoids dropping a denial for a version
+        # still installed elsewhere in the project.
+        for ref, pins in ((base, changes), (head, [(name, new, old) for name, old, new in changes])):
+            manifest = git(worktree, "show", f"{ref}:package.json").stdout
+            lock = git(worktree, "show", f"{ref}:{PNPM}").stdout
+            if "\ufffd" in manifest or "\ufffd" in lock or not pnpm_root_pins_match(manifest, lock, pins):
+                return False
+    except (InvalidRequest, AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError, RecursionError):
+        return False
+    return True
+
+
+def routine_diff(worktree, base, repo=None, *, head=None):
+    head = head or git_head(worktree)
+    paths = git(worktree, "diff", "--name-only", "--no-renames", "-z", base, head).stdout.split("\0")[:-1]
     for path in paths:
         # Restrict automation to ordinary files even when paths match the policy.
-        modes = git(worktree, "diff", "--raw", "--no-renames", "-z", base, "HEAD", "--", path).stdout
+        modes = git(worktree, "diff", "--raw", "--no-renames", "-z", base, head, "--", path).stdout
         if not modes.startswith(":100644 100644 "):
             return False
         if repo != LDP and Path(path).name in LOCKFILES:
             continue
         before = git(worktree, "show", f"{base}:{path}").stdout
-        after = git(worktree, "show", f"HEAD:{path}").stdout
+        after = git(worktree, "show", f"{head}:{path}").stdout
         if repo == LDP:
             try:
                 if ldp_versions_only(path, before, after):
@@ -374,6 +472,9 @@ def routine_diff(worktree, base, repo=None):
             except (ValueError, TypeError, AttributeError, KeyError):
                 pass
             return False
+        if path == "pnpm-workspace.yaml" and "package.json" in paths and PNPM in paths:
+            if pnpm_denial_versions_only(worktree, base, head, before, after):
+                continue
         if path in {"package.json", "pyproject.toml"}:
             try:
                 compare = manifest_versions_only if path == "package.json" else pyproject_versions_only
@@ -535,7 +636,7 @@ def publish_stack(db, api, batch, worktree, now):
         notice(batch, "already-integrated", "The default branch already contains every frozen source commit.")
         save(db, batch)
         return
-    if not routine_diff(worktree, batch["base"], api.repo):
+    if not routine_diff(worktree, batch["base"], api.repo, head=head):
         notice(batch, f"review-{head}",
                "The local changes go beyond dependency versions. Review the diff and handle publication and merge manually.")
         save(db, batch)
@@ -902,7 +1003,7 @@ def advance_direct(db, api, batch, worktree, now, task_busy):
         batch["phase"] = "complete"
         notice(batch, "already-integrated", "Main already contains the Dependabot update.")
         return
-    if not routine_diff(worktree, tip, api.repo):
+    if not routine_diff(worktree, tip, api.repo, head=head):
         notice(batch, f"review-{head}", "The local changes go beyond dependency versions. Review the original PR and local diff manually.")
         return
     if head != remote_head:
