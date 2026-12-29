@@ -135,7 +135,7 @@ class AvailabilityTests(unittest.TestCase):
         app = Mock()
         app.call.return_value = {"thread": {"turns": []}}
 
-        def advance(db, api, batch, worktree, now, *, task_busy):
+        def advance(db, api, batch, worktree, now, *, task_busy, app):
             dep.check_runs(api, batch, worktree, ("ci.yml", "codeql.yml"), event="pull_request",
                            branch=batch["branch"], sha=batch["head"], now=now)
 
