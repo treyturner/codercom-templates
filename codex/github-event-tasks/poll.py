@@ -244,7 +244,7 @@ def parse_subscriptions(text):
     return subscriptions
 
 
-def read_request(payload):
+def read_json(payload):
     def unique_keys(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -252,9 +252,13 @@ def read_request(payload):
         return result
 
     try:
-        request = json.loads(payload, object_pairs_hook=unique_keys)
+        return json.loads(payload, object_pairs_hook=unique_keys)
     except (TypeError, ValueError, RecursionError) as exc:
         raise InvalidRequest("invalid JSON") from exc
+
+
+def read_request(payload):
+    request = read_json(payload)
     if not isinstance(request, dict) or request.keys() != {"fork_sha", "upstream_sha", "run_id"}:
         raise InvalidRequest("invalid request keys")
     if not all(type(request[key]) is str and SHA.fullmatch(request[key])
@@ -279,14 +283,16 @@ def validate_request(request, run):
         raise InvalidRequest("request does not match workflow run and fork commit")
 
 
-def unzip_request(data, filename):
+def unzip_request(data, filename, *, limit=512, standard_zip=False):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
-            if len(entries) != 1 or entries[0].filename != filename or entries[0].file_size > 512:
+            if len(entries) != 1 or entries[0].filename != filename or entries[0].file_size > limit:
                 raise InvalidRequest("unexpected artifact contents")
+            if standard_zip and entries[0].compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise InvalidRequest("unsupported artifact compression")
             return archive.read(entries[0])
-    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
+    except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
         raise InvalidRequest("invalid artifact zip") from exc
 
 
@@ -1143,6 +1149,10 @@ class ContainerBuild:
     step: str = "Run ./.github/actions/build-test"
     branch_prefix: str = "automation/"
     version_arg: str = "UPSTREAM_REF"
+    result_contract: str = ""
+    result_role: str = ""
+    producer_id: str = ""
+    caller_revision: str = ""
 
 
 def container_source(repo, branch):
@@ -1150,7 +1160,7 @@ def container_source(repo, branch):
     if not config.exists():
         return ContainerBuild(repo, branch)
     try:
-        policies = json.loads(config.read_text())
+        policies = read_json(config.read_text())
         fields = policies.get(repo, {})
         source = ContainerBuild(repo, branch, **fields)
     except (ValueError, AttributeError, TypeError) as exc:
@@ -1160,6 +1170,11 @@ def container_source(repo, branch):
             or not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", source.workflow)
             or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", source.version_arg)):
         raise InvalidRequest("invalid container workflow or version argument")
+    if source.result_contract or source.result_role or source.producer_id or source.caller_revision:
+        if (source.result_contract != "container-result.v1" or not SHA.fullmatch(source.caller_revision)
+                or not re.fullmatch(r"[a-z0-9_.-]+", source.result_role)
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", source.producer_id)):
+            raise InvalidRequest("invalid container result policy")
     return source
 
 
@@ -1178,8 +1193,14 @@ def release_tag(source, pr):
     return match[1]
 
 
-def release_bump(api, source, number, tag):
-    files = list(api.collection(f"pulls/{number}/files"))
+def release_bump(api, source, pr, tag):
+    if source.result_contract:
+        base, head = pr["base"].get("sha"), pr["head"]["sha"]
+        if not SHA.fullmatch(base or ""):
+            return False
+        files = api.get_object(f"compare/{base}...{head}").get("files") or []
+    else:
+        files = list(api.collection(f"pulls/{pr['number']}/files"))
     if len(files) != 1:
         return False
     change = files[0]
@@ -1199,6 +1220,89 @@ def release_bump(api, source, number, tag):
             and tuple(map(int, old[1:].split("."))) < tuple(map(int, tag[1:].split("."))))
 
 
+def container_report(api, source, run):
+    role = source.result_role
+    name = f"container-result-v1-{role}-{run['id']}-{run['run_attempt']}"
+    artifacts = [a for a in api.collection(f"actions/runs/{run['id']}/artifacts", "artifacts")
+                 if a.get("name") == name]
+    if len(artifacts) != 1:
+        raise InvalidRequest("missing or ambiguous report")
+    artifact = artifacts[0]
+    link = artifact.get("workflow_run") or {}
+    if (artifact.get("expired") is not False or not positive_id(artifact.get("id"))
+            or link.get("id") != run["id"] or link.get("head_sha") != run["head_sha"]
+            or link.get("head_branch") != run["head_branch"]
+            or link.get("repository_id") != run["repository"]["id"]
+            or link.get("head_repository_id") != run["repository"]["id"]):
+        raise InvalidRequest("wrong report origin")
+    data = api.get(f"actions/artifacts/{artifact['id']}/zip", limit=16384, download=True)
+    if artifact.get("digest") != "sha256:" + hashlib.sha256(data).hexdigest():
+        raise InvalidRequest("report digest mismatch")
+    return read_json(unzip_request(data, f"container-result-{role}.json", limit=4096, standard_zip=True))
+
+
+def repairable_result(report, source, pr, run):
+    repo, merge = pr["base"]["repo"]["full_name"], pr.get("merge_commit_sha")
+    if not isinstance(report, dict) or not SHA.fullmatch(merge or ""):
+        return False
+    expected = dict(schema=source.result_contract, repository=repo, event="pull_request",
+                    workflow_ref=f"{repo}/{run['path']}@refs/pull/{pr['number']}/merge",
+                    workflow_sha=merge, checkout_sha=merge, head_sha=pr["head"]["sha"],
+                    run_id=run["id"], attempt=run["run_attempt"], pr=pr["number"],
+                    job="build-test", role=source.result_role, image=f"{source.result_role}:ci",
+                    test_path=".github/actions/build-test/smoke-test.sh",
+                    expected_version=release_tag(source, pr), outcome="failed")
+    if any(type(report.get(k)) is not type(v) or report[k] != v for k, v in expected.items()):
+        return False
+    # Phase alone conflates e.g. a compiler error with a registry outage.
+    platforms = report.get("platforms")
+    failure = report.get("phase"), report.get("failure_class")
+    if failure == ("build", "source"):
+        return platforms == {"linux/amd64": "skipped", "linux/arm64": "skipped"}
+    return failure == ("test", "assertion") and platforms in (
+        {"linux/amd64": "failed", "linux/arm64": "skipped"},
+        {"linux/amd64": "passed", "linux/arm64": "failed"})
+
+
+def caller_inputs(api, revision, workflow):
+    # The pilot runs one workflow and one local composite. The composite's
+    # Git tree covers its shared SHA, preflight and smoke scripts together.
+    tree = api.get_object(f"git/trees/{revision}?recursive=1")
+    if tree.get("truncated") is not False:
+        return None
+    paths = {workflow: "blob", ".github/actions/build-test": "tree"}
+    entries = {item["path"]: (item.get("mode"), item["sha"]) for item in tree.get("tree") or []
+               if item.get("path") in paths and item.get("type") == paths[item["path"]]
+               and SHA.fullmatch(item.get("sha") or "")}
+    return entries if entries.keys() == paths.keys() else None
+
+
+def receipt_failure(api, source, pr, run):
+    merge = pr.get("merge_commit_sha")
+    repo_id = (run.get("repository") or {}).get("id")
+    if (not positive_id(repo_id) or len(run["pull_requests"]) != 1
+            or not SHA.fullmatch(merge or "") or pr["base"]["repo"].get("id") != repo_id
+            or pr["head"]["repo"].get("id") != repo_id
+            or any((actor or {}).get("id") != int(source.producer_id)
+                   for actor in (pr.get("user"), run.get("actor"), run.get("triggering_actor")))):
+        return False
+    commit = api.get_object(f"git/commits/{merge}")
+    if [p.get("sha") for p in commit.get("parents") or []] != [pr["base"].get("sha"), run["head_sha"]]:
+        return False
+    reviewed = caller_inputs(api, source.caller_revision, run["path"])
+    if not reviewed or reviewed != caller_inputs(api, merge, run["path"]):
+        return False
+    try:
+        report = container_report(api, source, run)
+    except InvalidRequest as exc:
+        log("invalid_container_result", repo=source.repo, run_id=run["id"], reason=str(exc))
+        return False
+    if not repairable_result(report, source, pr, run):
+        log("container_result_not_repairable", repo=source.repo, run_id=run["id"])
+        return False
+    return True
+
+
 def container_failure(api, source, pr):
     """Only the newest PR run and its current attempt can authorize a repair."""
     head, number = pr["head"], pr["number"]
@@ -1216,13 +1320,20 @@ def container_failure(api, source, pr):
                        for link in run.get("pull_requests") or [])):
         return None
     run_id, attempt = run["id"], run["run_attempt"]
-    for job in api.collection(f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs"):
+    jobs = api.collection(f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    if source.result_contract:
+        jobs = [job for job in jobs if job.get("name") == source.job]
+        if len(jobs) != 1 or sum(s.get("name") == source.step for s in jobs[0].get("steps") or []) != 1:
+            return None
+    for job in jobs:
         if (job.get("name") == source.job and job.get("head_sha") == head["sha"]
                 and job.get("run_id") == run_id and job.get("run_attempt") == attempt
                 and positive_id(job.get("id")) and job.get("status") == "completed"
                 and job.get("conclusion") == "failure"
                 and any(step.get("name") == source.step and step.get("conclusion") == "failure"
                         for step in job.get("steps") or [])):
+            if source.result_contract and not receipt_failure(api, source, pr, run):
+                return None
             return run_id, attempt, job["id"]
     return None
 
@@ -1234,7 +1345,7 @@ def container_candidates(api, source):
         if not tag:
             continue
         failure = container_failure(api, source, pr)
-        if failure and release_bump(api, source, pr["number"], tag):
+        if failure and release_bump(api, source, pr, tag):
             run_id, attempt, job_id = failure
             yield dict(key=f"{source.repo}:{pr['number']}:{pr['head']['sha']}", number=pr["number"],
                        head=pr["head"]["sha"], branch=pr["head"]["ref"], tag=tag,
@@ -1293,14 +1404,18 @@ def process_container(db, api, source, state, request, socket):
                                 source.branch, [pr], bare=state / "commits.git"):
                     transition(db, request, "cleaned")
         return
-    if not current_release(source, request, pr) or not release_bump(api, source, request["number"], request["tag"]):
+    if not current_release(source, request, pr) or not release_bump(api, source, pr, request["tag"]):
         return
     checkout_commit(state, worktree, api.repo, request["head"], api.token)
     if git(worktree, "status", "--porcelain").stdout:
         raise InvalidRequest("unexpected local changes in release checkout")
     if container_failure(api, source, pr) != (request["run_id"], request["attempt"], request["job_id"]):
         return
-    if not current_release(source, request, api.get_object(f"pulls/{request['number']}")):
+    latest = api.get_object(f"pulls/{request['number']}")
+    if not current_release(source, request, latest):
+        return
+    if source.result_contract and (latest.get("merge_commit_sha") != pr.get("merge_commit_sha")
+                                   or latest["base"].get("sha") != pr["base"].get("sha")):
         return
     # Initialize a fresh connection after network and Git work, before recording
     # any ambiguous start. A broken connection cannot poison the next request.

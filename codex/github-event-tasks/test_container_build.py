@@ -1,9 +1,11 @@
+import hashlib
 import io
 import json
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -16,6 +18,32 @@ from poll import AppServer as RealAppServer, installation_github as real_install
 REPO = "treyturner/docker-xerabora"
 HEAD = "8b2640a39a5a70411926a8c6273c52f2e4f801bb"
 THREAD = "01a268b6-29c7-7ff0-8991-c20be7d87675"
+
+
+# Unmodified payload from docker-xeRAbora #11, run 52743926449, artifact 18238725853.
+PR11 = {
+    "schema": "container-result.v1",
+    "repository": "treyturner/docker-xeRAbora",
+    "workflow_ref": "treyturner/docker-xeRAbora/.github/workflows/pull-request.yml@refs/pull/11/merge",
+    "workflow_sha": "99657329aea6ea805db61ac022d4c6ca9c832d04",
+    "event": "pull_request",
+    "run_id": 52743926449,
+    "attempt": 1,
+    "job": "build-test",
+    "pr": 11,
+    "head_sha": "3bdf2ebe45fc6e2f7781052156ee35dd5b9da42d",
+    "checkout_sha": "99657329aea6ea805db61ac022d4c6ca9c832d04",
+    "role": "xerabora",
+    "image": "xerabora:ci",
+    "expected_version": "v3.0.0",
+    "test_path": ".github/actions/build-test/smoke-test.sh",
+    "platforms": {
+        "linux/amd64": "passed",
+        "linux/arm64": "passed"
+    },
+    "phase": "test",
+    "outcome": "passed"
+}
 
 
 class ContainerBuildTests(unittest.TestCase):
@@ -64,6 +92,160 @@ class ContainerBuildTests(unittest.TestCase):
         state = self.home / ".local/state/github-event-tasks" / REPO / poll.CONTAINER_EVENT
         with closing(sqlite3.connect(state / "requests.sqlite3")) as db:
             return dict(db.execute("SELECT number, phase FROM requests"))
+
+    def use_result(self):
+        config = self.home / ".config/github-event-tasks/container-builds.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({REPO: dict(result_contract="container-result.v1", result_role="xerabora",
+                                                 producer_id="1878152", caller_revision="c" * 40)}))
+        self.source = poll.container_source(REPO, "main")
+        self.repo["id"] = 1475998998
+        self.pr["base"]["sha"] = "48eff622154d153e47874697a69b4d736d76e6b4"
+        self.pr.update(user={"id": 1878152}, merge_commit_sha="a" * 40)
+        self.run_info.update(triggering_actor={"id": 1878152}, actor={"id": 1878152}, repository=self.repo)
+        self.jobs = [self.job]
+        self.tree = {"truncated": False, "tree": [
+            {"path": ".github/actions/build-test", "type": "tree", "mode": "040000", "sha": "b" * 40},
+            {"path": self.run_info["path"], "type": "blob", "mode": "100644", "sha": "f" * 40},
+        ]}
+        reviewed = {"truncated": False, "tree": [dict(item) for item in self.tree["tree"]]}
+        self.parents = [{"sha": self.pr["base"]["sha"]}, {"sha": HEAD}]
+        self.files = [self.change]
+
+        def get_object(path=""):
+            return {"": self.repo, "pulls/10": self.pr,
+                    f"git/trees/{'a' * 40}?recursive=1": self.tree,
+                    f"git/trees/{'c' * 40}?recursive=1": reviewed,
+                    "git/commits/" + "a" * 40: {"parents": self.parents},
+                    f"compare/{self.pr['base']['sha']}...{HEAD}": {"files": self.files}}[path]
+
+        self.api.get_object.side_effect = get_object
+
+        def collection(path, key=None):
+            if path == "actions/runs/51964500392/artifacts":
+                return self.artifacts
+            if path.endswith("/jobs"):
+                return self.jobs
+            return self.collection(path, key)
+
+        self.api.collection.side_effect = collection
+        # Replay the historical pin PR using the pilot report shape. This
+        # classified failure is synthetic. The original run predates v1.
+        self.report = dict(PR11, pr=10, head_sha=HEAD, checkout_sha="a" * 40, workflow_sha="a" * 40,
+                           workflow_ref=PR11["workflow_ref"].replace("/11/", "/10/"), run_id=51964500392,
+                           phase="build", outcome="failed", failure_class="source",
+                           platforms={"linux/amd64": "skipped", "linux/arm64": "skipped"})
+        self.upload(self.report)
+        return config
+
+    def upload(self, report, *, run=None, filename="container-result-xerabora.json"):
+        run = run or self.run_info
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(filename, report if isinstance(report, str) else json.dumps(report))
+        self.api.get.return_value = buf.getvalue()
+        link = dict(id=run["id"], head_sha=run["head_sha"], head_branch=run["head_branch"],
+                    repository_id=self.repo["id"], head_repository_id=self.repo["id"])
+        self.artifacts = [dict(id=18238725853, expired=False, workflow_run=link,
+                               name=f"container-result-v1-xerabora-{run['id']}-1",
+                               digest="sha256:" + hashlib.sha256(buf.getvalue()).hexdigest())]
+
+    def test_real_pr11_report_is_diagnostic(self):
+        self.use_result()
+        run = dict(self.run_info, id=PR11["run_id"], head_sha=PR11["head_sha"],
+                   head_branch="feat/shared-container-build-test", conclusion="success")
+        self.upload(PR11, run=run)
+        self.api.collection.side_effect = None
+        self.api.collection.return_value = self.artifacts
+        report = poll.container_report(self.api, self.source, run)
+        self.assertEqual(report, PR11)
+        self.assertNotEqual(report["head_sha"], report["checkout_sha"])
+        self.assertFalse(poll.repairable_result(report, self.source, self.pr, run))
+
+    def test_classified_failures_and_dispatch_recheck(self):
+        self.use_result()
+        candidate, = self.candidates()
+        self.assertEqual(candidate["key"], f"{REPO}:10:{HEAD}")
+        self.api.get.assert_called_once_with("actions/artifacts/18238725853/zip", limit=16384, download=True)
+        with patch.object(poll, "log") as log:
+            poll.run_container_subscription(REPO, None, dry_run=True)
+        log.assert_called_once_with("container_build_preview", repo=REPO, matches=[candidate])
+        self.assertFalse((self.home / ".local/state").exists())
+        self.upload(dict(self.report, phase="test", failure_class="assertion",
+                         platforms={"linux/amd64": "passed", "linux/arm64": "failed"}))
+        self.assertEqual(self.candidates(), [candidate])
+        self.artifacts.clear()
+        poll.process_container(None, self.api, self.source, self.home, dict(candidate, phase="queued"), None)
+        self.connect.assert_not_called()
+        self.app.call.assert_not_called()
+
+    def test_same_head_different_base_or_extra_files(self):
+        self.use_result()
+        candidate, = self.candidates()
+        with patch.dict(self.parents[0], sha="d" * 40):
+            self.assertEqual(self.candidates(), [])
+        self.files.append({"filename": ".github/actions/build-test/smoke-test.sh"})
+        self.assertEqual(self.candidates(), [])
+        self.files.pop()
+        get_object = self.api.get_object.side_effect
+        for update in ({"merge_commit_sha": "d" * 40}, {"base": dict(self.pr["base"], sha="e" * 40)}):
+            with self.subTest(update=update):
+                snapshots = iter([self.pr, dict(self.pr, **update)])
+                self.api.get_object.side_effect = lambda path: next(snapshots) if path == "pulls/10" else get_object(path)
+                poll.process_container(None, self.api, self.source, self.home, dict(candidate, phase="queued"), None)
+                self.connect.assert_not_called()
+
+    def test_no_fallback_for_unclassified_or_inconsistent_failure(self):
+        self.use_result()
+        for change in ({"failure_class": "transport"}, {"phase": "setup"}, {"failure_class": "assertion"},
+                       {"platforms": {"linux/amd64": "skipped"}}, {"schema": "container-result.v2"},
+                       {"outcome": "passed"}, {"job": "publish"}, {"workflow_sha": HEAD}, {"checkout_sha": HEAD},
+                       {"pr": 11}, {"head_sha": PR11["head_sha"]}, {"attempt": True}, {"attempt": 2},
+                       {"run_id": PR11["run_id"]}, {"expected_version": "v2.8.0"}, {"role": "other"}):
+            with self.subTest(change=change):
+                self.upload(dict(self.report, **change))
+                self.assertEqual(self.candidates(), [])
+        self.report.pop("failure_class")
+        self.upload(self.report)
+        self.assertEqual(self.candidates(), [])
+
+    def test_unrelated_workflow_change_preserves_eligibility(self):
+        self.use_result()
+        self.tree["tree"].append({"path": ".github/workflows/promote.yml", "type": "blob", "sha": "d" * 40})
+        self.assertEqual(len(self.candidates()), 1)
+        with patch.dict(self.tree["tree"][1], sha="d" * 40):
+            self.assertEqual(self.candidates(), [])
+        with patch.dict(self.tree, truncated=True):
+            self.assertEqual(self.candidates(), [])
+        self.tree["tree"].pop(0)
+        self.assertEqual(self.candidates(), [])
+
+    def test_ambiguous_or_untrusted_producer(self):
+        config = self.use_result()
+        for obj, change in ((self.run_info, {"actor": {"id": 42}}), (self.pr, {"user": {"id": 42}}),
+                            (self.run_info, {"triggering_actor": {"id": 42}}),
+                            (self.tree["tree"][0], {"sha": "d" * 40}), (self.pr, {"merge_commit_sha": None}),
+                            (self.run_info, {"pull_requests": self.run_info["pull_requests"] * 2}),
+                            (self.job, {"steps": self.job["steps"] * 2}),
+                            (self.artifacts[0]["workflow_run"], {"head_sha": PR11["head_sha"]}),
+                            (self.artifacts[0], {"expired": True}), (self.artifacts[0], {"digest": ""})):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertEqual(self.candidates(), [])
+        for items in (self.jobs, self.artifacts):
+            items.append(items[0])
+            self.assertEqual(self.candidates(), [])
+            items.pop()
+        config.write_text(json.dumps({REPO: {"result_contract": "container-result.v1"}}))
+        with self.assertRaises(poll.InvalidRequest):
+            poll.container_source(REPO, "main")
+
+    def test_bad_report_payload(self):
+        self.use_result()
+        self.upload(self.report, filename="../container-result-xerabora.json")
+        self.assertEqual(self.candidates(), [])
+        for data in ("{", "x" * 4097, "[]", '{"pr":42,' + json.dumps(self.report)[1:]):
+            self.upload(data)
+            self.assertEqual(self.candidates(), [])
 
     def test_moving_pin_is_not_an_in_place_upgrade(self):
         for gap in (" FROM alpine AS runtime\n", "@@ -50,2 +49,3 @@\n", "+ARG OTHER=x\n"):

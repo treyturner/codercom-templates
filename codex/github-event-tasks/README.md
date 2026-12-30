@@ -61,6 +61,25 @@ If the App Server explicitly rejects a thread or turn start as overloaded (`-320
 
 All chat handlers cap each App Server WebSocket message at 4 MiB and each RPC reply wait at 20 seconds, within the pass budget. The limit accommodates ordinary full thread reads on workspace versions that lack paginated history. A reply above the cap records the method and limit in the pending diagnostic and leaves the ledger in its current phase. Inspect the native task and its recent turns before taking manual action.
 
+### Optional v1 receipt policy
+
+Existing subscriptions keep the job and step checks above. For the dual-platform pilot, these four fields in a repository's `container-builds.json` entry opt into additional evidence checks. This example uses the reviewed xeRAbora #11 caller for **diagnostic replay only**. That revision has no explicit failure signals. For repair, select a reviewed commit that includes the classified producer.
+
+```json
+{
+  "treyturner/docker-xerabora": {
+    "result_contract": "container-result.v1",
+    "result_role": "xerabora",
+    "producer_id": "1878152",
+    "caller_revision": "c2b56e7234171aa125e7c9185ae2b5221deb673a"
+  }
+}
+```
+
+The producer is the numeric GitHub account ID for the PR author, original workflow actor and attempt initiator. Account identity alone cannot prove a scheduled release request. The reader compares the PR workflow and `.github/actions/build-test` directory at the tested merge with those at `caller_revision`. The directory includes the shared action pin and all local source and smoke checks. Changes to other workflows or funding files need no update. Review these inputs and the full dependency pins before choosing a revision. Keep the local checks self-contained in this directory. The pilot expects job key `build-test`, local image `<role>:ci`, and `.github/actions/build-test/smoke-test.sh`.
+
+The poller verifies the current test merge and its parents, compares the exact base and head for a pin-only update, and checks one run-linked artifact named `container-result-v1-<role>-<run>-<attempt>`. A classified source build failure (`phase=build`, `failure_class=source`, both platforms skipped) or smoke assertion (`phase=test`, `failure_class=assertion`, first failing platform recorded in amd64 then arm64 order) may qualify. The trusted caller must distinguish those failures from setup, network, registry and runtime infrastructure errors. A generic nonzero exit is insufficient. Missing, conflicting, invalid or unclassified evidence never falls back to the legacy rule. The report grants no release authority.
+
 ### Other container repositories
 
 Repositories following the same conventions need only a subscription. For different conventions, optionally override these defaults per lowercase repository in `~/.config/github-event-tasks/container-builds.json`. Use the exact job and step names from the Actions jobs API. `workflow` identifies the trunk workflow required for cleanup. Keep only the fields that differ.
