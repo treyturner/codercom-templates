@@ -61,6 +61,25 @@ If the App Server explicitly rejects a thread or turn start as overloaded (`-320
 
 All chat handlers cap each App Server WebSocket message at 4 MiB and each RPC reply wait at 20 seconds, within the pass budget. The limit accommodates ordinary full thread reads on workspace versions that lack paginated history. A reply above the cap records the method and limit in the pending diagnostic and leaves the ledger in its current phase. Inspect the native task and its recent turns before taking manual action.
 
+### Optional v1 receipt policy
+
+Existing subscriptions keep the job and step checks above. For the dual-platform pilot, these four fields in a repository's `container-builds.json` entry opt into additional evidence checks. This example uses the reviewed xeRAbora #11 caller for **diagnostic replay only**. Its shared action does not yet emit `failure_class`, so it cannot start repairs under this policy.
+
+```json
+{
+  "treyturner/docker-xerabora": {
+    "result_contract": "container-result.v1",
+    "result_role": "xerabora",
+    "producer_id": "1878152",
+    "caller_tree": "b362b6b2bf8db66f72b0e1b5741774485db0278f"
+  }
+}
+```
+
+The producer is the numeric GitHub account ID for the PR author, original workflow actor and attempt initiator. Account identity alone cannot prove a scheduled release request. The reviewed `.github` Git tree binds the workflow, pinned action adapter and smoke script together. A change anywhere in that tree requires a reviewed policy update. The pilot expects job key `build-test`, local image `<role>:ci`, and `.github/actions/build-test/smoke-test.sh`.
+
+The poller verifies the current test merge and its parents, compares the exact base and head for a pin-only update, and checks one run-linked artifact named `container-result-v1-<role>-<run>-<attempt>`. A classified source build failure (`phase=build`, `failure_class=source`, both platforms skipped) or smoke assertion (`phase=test`, `failure_class=assertion`, first failing platform recorded in amd64 then arm64 order) may qualify. The trusted caller must distinguish those failures from setup, network, registry and runtime infrastructure errors. A generic nonzero exit is insufficient. Missing, conflicting, invalid or unclassified evidence never falls back to the legacy rule. The report grants no release authority.
+
 ### Other container repositories
 
 Repositories following the same conventions need only a subscription. For different conventions, optionally override these defaults per lowercase repository in `~/.config/github-event-tasks/container-builds.json`. Use the exact job and step names from the Actions jobs API. `workflow` identifies the trunk workflow required for cleanup. Keep only the fields that differ.
