@@ -97,19 +97,25 @@ class ContainerBuildTests(unittest.TestCase):
         config = self.home / ".config/github-event-tasks/container-builds.json"
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({REPO: dict(result_contract="container-result.v1", result_role="xerabora",
-                                                 producer_id="1878152", caller_tree="c" * 40)}))
+                                                 producer_id="1878152", caller_revision="c" * 40)}))
         self.source = poll.container_source(REPO, "main")
         self.repo["id"] = 1475998998
         self.pr["base"]["sha"] = "48eff622154d153e47874697a69b4d736d76e6b4"
         self.pr.update(user={"id": 1878152}, merge_commit_sha="a" * 40)
         self.run_info.update(triggering_actor={"id": 1878152}, actor={"id": 1878152}, repository=self.repo)
         self.jobs = [self.job]
-        self.tree = {"truncated": False, "tree": [{"path": ".github", "type": "tree", "sha": "c" * 40}]}
+        self.tree = {"truncated": False, "tree": [
+            {"path": ".github/actions/build-test", "type": "tree", "mode": "040000", "sha": "b" * 40},
+            {"path": self.run_info["path"], "type": "blob", "mode": "100644", "sha": "f" * 40},
+        ]}
+        reviewed = {"truncated": False, "tree": [dict(item) for item in self.tree["tree"]]}
         self.parents = [{"sha": self.pr["base"]["sha"]}, {"sha": HEAD}]
         self.files = [self.change]
 
         def get_object(path=""):
-            return {"": self.repo, "pulls/10": self.pr, "git/trees/" + "a" * 40: self.tree,
+            return {"": self.repo, "pulls/10": self.pr,
+                    f"git/trees/{'a' * 40}?recursive=1": self.tree,
+                    f"git/trees/{'c' * 40}?recursive=1": reviewed,
                     "git/commits/" + "a" * 40: {"parents": self.parents},
                     f"compare/{self.pr['base']['sha']}...{HEAD}": {"files": self.files}}[path]
 
@@ -201,6 +207,17 @@ class ContainerBuildTests(unittest.TestCase):
                 self.assertEqual(self.candidates(), [])
         self.report.pop("failure_class")
         self.upload(self.report)
+        self.assertEqual(self.candidates(), [])
+
+    def test_unrelated_workflow_change_preserves_eligibility(self):
+        self.use_result()
+        self.tree["tree"].append({"path": ".github/workflows/promote.yml", "type": "blob", "sha": "d" * 40})
+        self.assertEqual(len(self.candidates()), 1)
+        with patch.dict(self.tree["tree"][1], sha="d" * 40):
+            self.assertEqual(self.candidates(), [])
+        with patch.dict(self.tree, truncated=True):
+            self.assertEqual(self.candidates(), [])
+        self.tree["tree"].pop(0)
         self.assertEqual(self.candidates(), [])
 
     def test_ambiguous_or_untrusted_producer(self):

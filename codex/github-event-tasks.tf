@@ -30,7 +30,7 @@ resource "coder_script" "github_event_tasks" {
 
   script = <<-BASH
     #!/bin/bash
-    set -eu
+    set -euo pipefail
     umask 077
     tools_dir="$HOME/.local/lib/github-event-tasks"
     bin_dir="$HOME/.local/bin"
@@ -41,8 +41,8 @@ resource "coder_script" "github_event_tasks" {
     cat > "$staging/pr_gate.py" <<'GITHUB_EVENT_PR_GATE'
     ${file("${path.module}/github-event-tasks/pr_gate.py")}
     GITHUB_EVENT_PR_GATE
-    cat > "$staging/poll.py" <<'GITHUB_EVENT_POLLER'
-    ${file("${path.module}/github-event-tasks/poll.py")}
+    base64 --decode <<'GITHUB_EVENT_POLLER' | gzip -dc > "$staging/poll.py"
+    ${base64gzip(file("${path.module}/github-event-tasks/poll.py"))}
     GITHUB_EVENT_POLLER
     cat > "$staging/github-event-tasks" <<'GITHUB_EVENT_CLI'
     #!/bin/bash
@@ -68,11 +68,11 @@ resource "coder_script" "keep_workflows_alive" {
 
   script = <<-BASH
     #!/bin/bash
-    set -eu
+    set -euo pipefail
     umask 077
     export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
-    exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script - --keep-workflows-alive <<'GITHUB_EVENT_POLLER'
-    ${file("${path.module}/github-event-tasks/poll.py")}
+    base64 --decode <<'GITHUB_EVENT_POLLER' | gzip -dc | /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script - --keep-workflows-alive
+    ${base64gzip(file("${path.module}/github-event-tasks/poll.py"))}
     GITHUB_EVENT_POLLER
   BASH
 }

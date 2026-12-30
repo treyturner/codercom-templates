@@ -1152,7 +1152,7 @@ class ContainerBuild:
     result_contract: str = ""
     result_role: str = ""
     producer_id: str = ""
-    caller_tree: str = ""
+    caller_revision: str = ""
 
 
 def container_source(repo, branch):
@@ -1170,8 +1170,8 @@ def container_source(repo, branch):
             or not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", source.workflow)
             or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", source.version_arg)):
         raise InvalidRequest("invalid container workflow or version argument")
-    if source.result_contract or source.result_role or source.producer_id or source.caller_tree:
-        if (source.result_contract != "container-result.v1" or not SHA.fullmatch(source.caller_tree)
+    if source.result_contract or source.result_role or source.producer_id or source.caller_revision:
+        if (source.result_contract != "container-result.v1" or not SHA.fullmatch(source.caller_revision)
                 or not re.fullmatch(r"[a-z0-9_.-]+", source.result_role)
                 or not re.fullmatch(r"[1-9][0-9]{0,18}", source.producer_id)):
             raise InvalidRequest("invalid container result policy")
@@ -1264,9 +1264,20 @@ def repairable_result(report, source, pr, run):
         {"linux/amd64": "passed", "linux/arm64": "failed"})
 
 
+def caller_inputs(api, revision, workflow):
+    # The pilot runs one workflow and one local composite. The composite's
+    # Git tree covers its shared SHA, preflight and smoke scripts together.
+    tree = api.get_object(f"git/trees/{revision}?recursive=1")
+    if tree.get("truncated") is not False:
+        return None
+    paths = {workflow: "blob", ".github/actions/build-test": "tree"}
+    entries = {item["path"]: (item.get("mode"), item["sha"]) for item in tree.get("tree") or []
+               if item.get("path") in paths and item.get("type") == paths[item["path"]]
+               and SHA.fullmatch(item.get("sha") or "")}
+    return entries if entries.keys() == paths.keys() else None
+
+
 def receipt_failure(api, source, pr, run):
-    # Pilot policy binds the reviewed workflow, adapter (including its shared
-    # SHA) and smoke script as one .github tree on the tested merge commit.
     merge = pr.get("merge_commit_sha")
     repo_id = (run.get("repository") or {}).get("id")
     if (not positive_id(repo_id) or len(run["pull_requests"]) != 1
@@ -1278,10 +1289,8 @@ def receipt_failure(api, source, pr, run):
     commit = api.get_object(f"git/commits/{merge}")
     if [p.get("sha") for p in commit.get("parents") or []] != [pr["base"].get("sha"), run["head_sha"]]:
         return False
-    tree = api.get_object(f"git/trees/{merge}")
-    if tree.get("truncated") is not False or not any(
-            item.get("path") == ".github" and item.get("type") == "tree" and item.get("sha") == source.caller_tree
-            for item in tree.get("tree") or []):
+    reviewed = caller_inputs(api, source.caller_revision, run["path"])
+    if not reviewed or reviewed != caller_inputs(api, merge, run["path"]):
         return False
     try:
         report = container_report(api, source, run)
