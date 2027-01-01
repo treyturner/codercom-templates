@@ -65,6 +65,7 @@ CONTAINER_READ = {**REPO_READ, "actions": "read"}
 STACK_READ = {**CONTAINER_READ, "checks": "read", "statuses": "read"}
 ALERT_READ = {**REPO_READ, "vulnerability_alerts": "read"}
 ALERT_OBSERVE = {**ALERT_READ, "actions": "read", "checks": "read"}
+ALERT_REVIEW_READ = {**ALERT_OBSERVE, "statuses": "read"}
 PR_WRITE = {"metadata": "read", "pull_requests": "write"}
 ALERT_PUBLISH = {**PR_WRITE, "contents": "write"}
 STACK_PUBLISH = {**ALERT_PUBLISH, "workflows": "write"}

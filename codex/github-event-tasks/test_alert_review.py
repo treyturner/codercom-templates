@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import alert_review as review
 import alerts
 import dependabot as dep
-from poll import GitHubError
+from poll import ALERT_OBSERVE, ALERT_REVIEW_READ, GitHubError
 
 
 REPO = dep.NUREVOLUTION
@@ -74,7 +74,7 @@ class AlertReviewTests(unittest.TestCase):
         self.writer.write.side_effect = self.post
         self.identity = self.enterContext(patch.object(review, "github_token", return_value="fixture"))
         self.clients = self.enterContext(patch.object(review, "GitHub", side_effect=self.github))
-        self.enterContext(patch.object(alerts, "client", return_value=self.api))
+        self.alert_client = self.enterContext(patch.object(alerts, "client", return_value=self.api))
         self.enterContext(patch.object(alerts, "app_server"))
         self.enterContext(patch.object(dep, "deliver_notice"))
         self.enterContext(patch.object(dep, "HOME", self.root))
@@ -256,6 +256,49 @@ class AlertReviewTests(unittest.TestCase):
         self.statuses = []
         self.checks = []
         self.assertIn("check runs", self.run_service()["reason"])
+        self.writer.write.assert_not_called()
+
+    def test_private_commit_statuses_use_separate_read_scope(self):
+        review_api = Mock(repo=REPO)
+        review_api.get_object.side_effect = self.get_object
+        review_api.get.side_effect = self.api.get
+        review_api.collection.side_effect = self.collection
+
+        def observation_only(endpoint, key=None):
+            if endpoint == f"commits/{HEAD}/status":
+                raise GitHubError("Commit statuses read required", status=403)
+            return self.collection(endpoint, key)
+
+        def scoped(repo, permissions):
+            self.assertEqual(repo, REPO)
+            if permissions == ALERT_OBSERVE:
+                return self.api
+            self.assertEqual(permissions, {**ALERT_OBSERVE, "statuses": "read"})
+            return review_api
+
+        self.api.collection.side_effect = observation_only
+        self.alert_client.side_effect = scoped
+        self.assertEqual(self.run_service()["state"], "waiting_review")
+        self.comments.append(self.clean())
+        self.assertEqual(self.run_service()["state"], "reviewed_green")
+        self.alert_client.assert_any_call(REPO, ALERT_REVIEW_READ)
+        review_api.collection.assert_any_call(f"commits/{HEAD}/status", "statuses")
+        self.writer.write.assert_called_once()
+
+    def test_denied_review_read_scope_keeps_ordinary_alert_observation_working(self):
+        def scoped(repo, permissions):
+            if permissions == ALERT_OBSERVE:
+                return self.api
+            self.assertEqual(permissions, ALERT_REVIEW_READ)
+            raise GitHubError("installation did not grant that permission", status=422)
+
+        self.alert_client.side_effect = scoped
+        outcome = self.run_service()
+        self.assertEqual(outcome["state"], "blocked")
+        self.assertIn("Commit statuses read", outcome["reason"])
+        saved = self.ledger()
+        self.assertEqual(saved["phase"], "review")
+        self.assertEqual(saved["observed_ci"][0], HEAD)
         self.writer.write.assert_not_called()
 
     def test_head_is_rechecked_before_post_and_before_reporting_green(self):

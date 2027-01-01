@@ -153,7 +153,7 @@ def review_result(api, head, request, comments, reviews):
     return None
 
 
-def coordinate(db, api, batch, pr, validate):
+def coordinate(db, api, batch, pr, validate, *, review_client):
     head = batch["head"]
     number = batch["pr"]
     endpoint = f"pulls/{number}"
@@ -171,6 +171,13 @@ def coordinate(db, api, batch, pr, validate):
 
     try:
         eligible(pr, batch, validate)
+        try:
+            api = review_client()
+        except GitHubError as exc:
+            if exc.status not in {403, 422} or exc.retry_at is not None:
+                raise
+            report("blocked", "alert review App access denied; verify the existing Commit statuses read grant")
+            return
         verify_ci(api, batch)
         result["dependencies"] = verify_dependencies(api, batch)
         repo = api.get_object()

@@ -13,7 +13,7 @@ from alert_repair import ResolverUnavailable, candidate
 from alert_review import coordinate
 from poll import ALERT_EVENT as EVENT
 from poll import (
-    ALERT_OBSERVE, ALERT_PUBLISH, ALERT_READ, CONTENTS_WRITE, AppTransportError,
+    ALERT_OBSERVE, ALERT_PUBLISH, ALERT_READ, ALERT_REVIEW_READ, CONTENTS_WRITE, AppTransportError,
     GitHubError, InvalidRequest, app_server, log, positive_id,
 )
 
@@ -239,7 +239,8 @@ def observe(api, batch, worktree, *, db=None):
     if pr["state"] == "open":
         observe_ci(api, batch, "pull_request", batch["branch"], batch["head"])
         if db is not None and batch["phase"] == "review":
-            coordinate(db, api, batch, pr, lambda current: check_identity(api, batch, current))
+            coordinate(db, api, batch, pr, lambda current: check_identity(api, batch, current),
+                       review_client=lambda: client(api.repo, ALERT_REVIEW_READ))
         return
     if not dep.merged_pr_identity(api, pr, batch["target"]):
         raise InvalidRequest("cannot verify merged security PR")
