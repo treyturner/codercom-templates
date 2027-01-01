@@ -65,6 +65,7 @@ CONTAINER_READ = {**REPO_READ, "actions": "read"}
 STACK_READ = {**CONTAINER_READ, "checks": "read", "statuses": "read"}
 ALERT_READ = {**REPO_READ, "vulnerability_alerts": "read"}
 ALERT_OBSERVE = {**ALERT_READ, "actions": "read", "checks": "read"}
+ALERT_REVIEW_READ = {**ALERT_OBSERVE, "statuses": "read"}
 PR_WRITE = {"metadata": "read", "pull_requests": "write"}
 ALERT_PUBLISH = {**PR_WRITE, "contents": "write"}
 STACK_PUBLISH = {**ALERT_PUBLISH, "workflows": "write"}
@@ -1923,6 +1924,8 @@ def pending_batches(db, socket_ready):
         log("github_event_pending", batch=batch["id"], phase=phase,
             age_seconds=max(0, int(time.time()) - since) if since is not None else None,
             reason=reason, task=f"codex://threads/{thread}" if thread else None)
+        if phase == "review" and batch.get("security") and batch.get("codex_review"):
+            log("alert_codex_review", batch=batch["id"], **batch["codex_review"])
 
 
 def poll_status(repo):

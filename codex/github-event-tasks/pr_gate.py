@@ -65,7 +65,7 @@ def check_pr(args):
     return pr
 
 
-def codex_approved(head, request, comments, reviews):
+def codex_approved(head, request, comments, reviews, *, resolve_commit=None):
     approvals = []
     findings = []
     requested_at = request["created_at"]
@@ -82,7 +82,8 @@ def codex_approved(head, request, comments, reviews):
                 or not comment["body"].removeprefix(REVIEW_RECEIPT).startswith(CLEAN_REVIEW)):
             continue
         reviewed_commit = REVIEWED_COMMIT.search(comment["body"])
-        if reviewed_commit and head.startswith(reviewed_commit[1]):
+        if reviewed_commit and (resolve_commit(reviewed_commit[1]) == head if resolve_commit
+                                else head.startswith(reviewed_commit[1])):
             approvals.append(comment["created_at"])
     return bool(approvals) and (not findings or max(approvals) > max(findings))
 
