@@ -233,6 +233,12 @@ class ContainerBuildTests(unittest.TestCase):
             with patch.dict(obj, change):
                 self.assertFalse(self.candidates())
         self.record_request()
+        self.upstream.side_effect = poll.GitHubError("deleted release", status=404)
+        self.assertFalse(self.candidates())
+        self.upstream.side_effect = poll.GitHubError("rate limited", status=429)
+        with self.assertRaises(poll.GitHubError):
+            self.candidates()
+        self.upstream.side_effect = None
         self.upstream.return_value = False
         self.assertFalse(self.candidates())
         self.upstream.return_value = True
@@ -431,7 +437,8 @@ class ContainerBuildTests(unittest.TestCase):
                        {"platforms": {"linux/amd64": "skipped"}}, {"schema": "container-result.v2"},
                        {"outcome": "passed"}, {"job": "publish"}, {"workflow_sha": HEAD}, {"checkout_sha": HEAD},
                        {"pr": 11}, {"head_sha": PR11["head_sha"]}, {"attempt": True}, {"attempt": 2},
-                       {"run_id": PR11["run_id"]}, {"expected_version": "v2.8.0"}, {"role": "other"}):
+                       {"run_id": PR11["run_id"]}, {"expected_version": "v2.8.0"}, {"role": "other"},
+                       {"source": {"commit": "e"*40}}, {"source_commits": {"linux/amd64": "e"*40}}):
             with self.subTest(change=change):
                 self.upload(dict(self.report, **change))
                 self.assertEqual(self.candidates(), [])

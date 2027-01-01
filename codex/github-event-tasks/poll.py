@@ -1304,6 +1304,10 @@ def repairable_result(report, source, pr, run, *, role=None, request=None, faile
             return failure == ("test", None) and platforms == {"linux/amd64": "passed"}
         return (failed == f"Smoke test {role} candidate" and failure == ("test", "assertion")
                 and platforms == {"linux/amd64": "failed"})
+    # The reviewed xe PR producer has a tag-only schema. Never silently
+    # accept new source claims without checking them against the request.
+    if source.repo == XERABORA and report.keys() != expected.keys() | {"phase", "failure_class", "platforms"}:
+        return False
     if failure == ("build", "source"):
         return platforms == {"linux/amd64": "skipped", "linux/arm64": "skipped"}
     return failure == ("test", "assertion") and platforms in (
@@ -1478,6 +1482,11 @@ def receipt_failure(api, source, pr, run, jobs):
         if job_id and source.repo in (OPENCLAW, XERABORA) and not current_upstream(source.repo, request["release"]):
             return None
         return job_id
+    except GitHubError as exc:
+        # A deleted release, tag or artifact invalidates just this proposal.
+        if exc.status != 404:
+            raise
+        log("container_evidence_gone", repo=source.repo, run_id=run["id"])
     except (InvalidRequest, KeyError, TypeError, ValueError, AttributeError) as exc:
         log("invalid_container_result", repo=source.repo, run_id=run["id"], reason=type(exc).__name__)
     return None
