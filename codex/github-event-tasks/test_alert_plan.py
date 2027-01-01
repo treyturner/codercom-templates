@@ -110,6 +110,34 @@ snapshots:
         with self.assertRaisesRegex(InvalidRequest, "declared dependency"):
             lock_paths(PNPM, lock, {"devDependencies": {"runner": "1.0.1"}})
 
+    def test_pnpm_transitive_aliases_trace_the_actual_package_identity(self):
+        lock = """
+lockfileVersion: '9.0'
+importers: {'.': {dependencies: {runner: {specifier: 1.0.0, version: 1.0.0}}}}
+packages:
+  runner@1.0.0: {resolution: {integrity: fixture}}
+  string-width@4.2.3: {resolution: {integrity: fixture}}
+  '@scope/format@1.0.0': {resolution: {integrity: fixture}}
+  peer@1.0.1: {resolution: {integrity: fixture}}
+snapshots:
+  runner@1.0.0:
+    dependencies:
+      string-width-cjs: string-width@4.2.3
+      format-cjs: 'npm:@scope/format@1.0.0(peer@1.0.1)'
+  string-width@4.2.3: {}
+  '@scope/format@1.0.0(peer@1.0.1)':
+    dependencies: {peer: 1.0.1}
+  peer@1.0.1: {}
+"""
+        manifest = {"dependencies": {"runner": "1.0.0"}}
+        graph = lock_paths(PNPM, lock, manifest)
+        records = [dict(ALERT, number=10, name="string-width", range="<4.2.4", path=PNPM),
+                   dict(ALERT, number=11, name="peer", path=PNPM)]
+        first, second = trace_alerts(graph, records)
+        self.assertEqual(first["instances"][0]["paths"][0]["chain"], ["runner@1.0.0", "string-width@4.2.3"])
+        self.assertEqual(second["instances"][0]["paths"][0]["chain"],
+                         ["runner@1.0.0", "@scope/format@1.0.0", "peer@1.0.1"])
+
 
 class CandidatePlannerTests(unittest.TestCase):
     def setUp(self):

@@ -87,7 +87,9 @@ def pnpm_paths(text, declared):
             if not isinstance(reference, str):
                 raise InvalidRequest("invalid pnpm dependency reference")
             alias = reference.removeprefix("npm:")
-            key = alias if alias != reference or alias.startswith(name + "@") else f"{name}@{alias}"
+            identity, separator, _ = alias.split("(", 1)[0].rpartition("@")
+            qualified = separator and NAME.fullmatch(identity)
+            key = alias if qualified else f"{name}@{reference}"
             return prefix + key if key in snapshots else None
 
         for key, fields in snapshots.items():
