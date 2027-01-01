@@ -10,6 +10,7 @@ from urllib.parse import quote
 import dependabot as dep
 from alert_graph import PNPM, advisory, affected, alerts, content, graph, improvements
 from alert_repair import ResolverUnavailable, candidate
+from alert_review import coordinate
 from poll import ALERT_EVENT as EVENT
 from poll import (
     ALERT_OBSERVE, ALERT_PUBLISH, ALERT_READ, CONTENTS_WRITE, AppTransportError,
@@ -230,13 +231,15 @@ def observe_ci(api, batch, event, branch, sha):
     return bool(runs) and all(run["conclusion"] == "success" for run in runs.values())
 
 
-def observe(api, batch, worktree):
+def observe(api, batch, worktree, *, db=None):
     pr = api.get_object(f"pulls/{batch['pr']}")
     if observe_unmerged_closure(api, batch, pr, worktree):
         return
     check_identity(api, batch, pr)
     if pr["state"] == "open":
         observe_ci(api, batch, "pull_request", batch["branch"], batch["head"])
+        if db is not None and batch["phase"] == "review":
+            coordinate(db, api, batch, pr, lambda current: check_identity(api, batch, current))
         return
     if not dep.merged_pr_identity(api, pr, batch["target"]):
         raise InvalidRequest("cannot verify merged security PR")
@@ -325,7 +328,7 @@ def service(repo, socket, state, stacked, stack_active):
                 if batch["phase"] == "publishing":
                     publish(db, api, batch, worktree, stacked)
                 elif batch["phase"] in ("review", "verifying"):
-                    observe(api, batch, worktree)
+                    observe(api, batch, worktree, db=db)
                 batch.pop("blocked", None)
                 dep.save(db, batch)
                 unsent = any(entry["state"] != "sent" for entry in batch["notices"].values())
@@ -348,6 +351,9 @@ def service(repo, socket, state, stacked, stack_active):
                             writer, app, batch["thread"], worktree, batch["target"], [pr],
                             staging=state / f"cleanup-{batch['id']}")
             except (GitHubError, InvalidRequest, AppTransportError) as exc:
+                if batch["phase"] == "review" and isinstance(exc, (GitHubError, InvalidRequest)):
+                    batch["codex_review"] = {"head": batch["head"], "pr": batch["pr"],
+                                             "url": dep.pr_link(api, batch["pr"]), "state": "blocked", "reason": str(exc)}
                 if batch.get("blocked") != str(exc):
                     batch["blocked"] = str(exc)
                     log("alert_repair_blocked", repo=repo, batch=batch["id"], reason=str(exc))

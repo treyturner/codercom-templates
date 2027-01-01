@@ -1923,6 +1923,8 @@ def pending_batches(db, socket_ready):
         log("github_event_pending", batch=batch["id"], phase=phase,
             age_seconds=max(0, int(time.time()) - since) if since is not None else None,
             reason=reason, task=f"codex://threads/{thread}" if thread else None)
+        if phase == "review" and batch.get("security") and batch.get("codex_review"):
+            log("alert_codex_review", batch=batch["id"], **batch["codex_review"])
 
 
 def poll_status(repo):

@@ -94,7 +94,7 @@ resource "coder_script" "dependabot_batches" {
     scripts=$(mktemp -d)
     trap 'rm -f "$scripts"/*.py; rmdir "$scripts"' EXIT
     # Coder passes this entire script as one bash -c argument (128 KiB on Linux with 4 KiB pages).
-    %{for name in ["poll", "dependabot", "alerts", "alert_graph", "alert_repair"]}
+    %{for name in ["poll", "dependabot", "alerts", "alert_graph", "alert_repair", "alert_review", "pr_gate"]}
     base64 --decode <<'WORKER_GZIP' | gzip -dc > "$scripts/${name}.py"
     ${base64gzip(file("${path.module}/github-event-tasks/${name}.py"))}
     WORKER_GZIP
