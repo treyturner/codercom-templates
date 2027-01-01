@@ -60,6 +60,28 @@ def verify_ci(api, batch):
         raise InvalidRequest("exact-head commit status is pending or unsuccessful")
 
 
+def added_versions(before, after):
+    return {name: versions - before.get(name, set()) for name, versions in after.items()
+            if versions - before.get(name, set())}
+
+
+def reviewed_advisories_for_versions(changed):
+    if any(not NAME.fullmatch(name) for name in changed):
+        raise InvalidRequest("unsupported changed npm package identity")
+    pairs = sorted((name, str(version)) for name, versions in changed.items() for version in versions)
+    if not pairs or len(pairs) > 100:
+        raise InvalidRequest("changed npm version list is empty or exceeds the advisory lookup limit")
+    query = dep.query("advisories", ecosystem="npm", type="reviewed",
+                      affects=",".join(f"{name}@{version}" for name, version in pairs))
+    for record in GitHub(None).collection(query):
+        for item in record["vulnerabilities"]:
+            package = item["package"]
+            if package["ecosystem"] == "npm" and any(vulnerable(version, item["vulnerable_version_range"])
+                    for version in changed.get(package["name"], ())):
+                raise InvalidRequest(f"changed version matches reviewed advisory {record['ghsa_id']}")
+    return pairs
+
+
 def verify_dependencies(api, batch):
     path, base, head = (batch[key] for key in ("path", "base", "head"))
     files = list(api.collection(f"pulls/{batch['pr']}/files"))
@@ -77,13 +99,9 @@ def verify_dependencies(api, batch):
         current = api.get_object(f"dependabot/alerts/{record['number']}")
         if current.get("state") != "open" or advisory(current) != record:
             raise InvalidRequest(f"Dependabot alert {record['number']} changed since repair publication")
-    changed = {name: versions - before.get(name, set()) for name, versions in after.items()
-               if versions - before.get(name, set())}
-    if any(not NAME.fullmatch(name) for name in changed):
-        raise InvalidRequest("unsupported changed npm package identity")
-    pairs = sorted((name, str(version)) for name, versions in changed.items() for version in versions)
-    if not pairs or len(pairs) > 100:
-        raise InvalidRequest("changed npm version list is empty or exceeds the advisory lookup limit")
+    changed = added_versions(before, after)
+    # Check exact added versions even if the submitted graph is complete or unavailable.
+    pairs = reviewed_advisories_for_versions(changed)
     coverage = "unavailable"
     try:
         diff = api.get(f"dependency-graph/compare/{base}...{head}")
@@ -93,16 +111,6 @@ def verify_dependencies(api, batch):
     except GitHubError as exc:
         if exc.status not in (403, 404, 422) or exc.retry_at is not None:
             raise
-    # Query reviewed GitHub advisories by exact added versions even if the submitted graph is complete.
-    # Old vulnerable versions and unrelated alerts do not participate in this comparison.
-    query = dep.query("advisories", ecosystem="npm", type="reviewed",
-                      affects=",".join(f"{name}@{version}" for name, version in pairs))
-    for record in GitHub(None).collection(query):
-        for item in record["vulnerabilities"]:
-            package = item["package"]
-            if package["ecosystem"] == "npm" and any(vulnerable(version, item["vulnerable_version_range"])
-                    for version in changed.get(package["name"], ())):
-                raise InvalidRequest(f"changed version matches reviewed advisory {record['ghsa_id']}")
     return {"graph": coverage, "changed_versions": len(pairs), "improved": sorted(intended)}
 
 

@@ -48,7 +48,7 @@ def node_binaries(manifest):
     return node.parent
 
 
-def resolve(path, manifest_text, original, workspace, names):
+def resolve(path, manifest_text, original, workspace, names, *, reconcile_manifest=False):
     manifest = json.loads(manifest_text, object_pairs_hook=unique)
     validate_manifest(manifest)
     before = graph(path, original)
@@ -67,8 +67,11 @@ def resolve(path, manifest_text, original, workspace, names):
             if not os.access(binaries / "npm", os.X_OK):
                 raise ResolverUnavailable("install npm alongside the selected Node runtime")
             version = json.loads(original)["lockfileVersion"]
-            command = [str(binaries / "npm"), "update", "--ignore-scripts", "--no-audit", "--no-fund",
+            command = [str(binaries / "npm"), "install" if reconcile_manifest else "update",
+                       "--ignore-scripts", "--no-audit", "--no-fund",
                        "--package-lock-only", f"--lockfile-version={version}"]
+            if reconcile_manifest:
+                command.append("--strict-peer-deps")
         else:
             manager = re.fullmatch(r"pnpm@(\d+\.\d+\.\d+)", manifest.get("packageManager", ""))
             if not manager:
@@ -85,9 +88,11 @@ def resolve(path, manifest_text, original, workspace, names):
                         raise InvalidRequest("custom package extension requires review")
                     validate_manifest(extension)
                 (root / "pnpm-workspace.yaml").write_text(workspace)
-            command = [str(binaries / "node"), str(executable), "update", "--depth", str(len(before)),
-                       "--lockfile-only", "--ignore-scripts"]
-        run_resolver([*command, *sorted(names)], root, env)
+            command = [str(binaries / "node"), str(executable)]
+            command.extend(["install", "--no-frozen-lockfile", "--strict-peer-dependencies"] if reconcile_manifest
+                           else ["update", "--depth", str(len(before))])
+            command.extend(["--lockfile-only", "--ignore-scripts"])
+        run_resolver(command if reconcile_manifest else [*command, *sorted(names)], root, env)
         if json.loads((root / "package.json").read_text()) != manifest:
             raise InvalidRequest("manifest changes require review")
         return (root / path).read_text()

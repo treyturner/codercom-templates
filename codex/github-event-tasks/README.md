@@ -271,4 +271,24 @@ uv run --script codex/github-event-tasks/dependabot.py --dry-run --resolve
 - An offline Codex chat examines project checks and the proposed repair. The worker reports observed CI for the PR head and merged commit and sends failures to the same chat. Review the project's actual checks before merging. For NuRevolution check Verify and CodeQL. For supertest-examples inspect the Mocha tests and their external API requirements, since the repository has no Actions CI.
 - The worker rechecks the merged graph and GitHub's individual alert states independently. Only `fixed` confirms closure. Missing, open or dismissed alerts remain unconfirmed. Automated cleanup also requires a known trunk CI policy and its deployment evidence, including NuRevolution's downstream deploy. Repositories without that evidence retain the checkout and chat for review.
 
+### Plan a related dependency group
+
+Use `alert_plan.py` from the template repository when a lock-only update cannot clear a group. The planner uses the existing read-only App profile and the repository's current default-branch commit. `--trace` shows each vulnerable lock occurrence, its immediate parents, and a shortest trace from each reachable direct dependency. The exact package identities account for npm's nested installs and pnpm's peer snapshots and separate package-manager document.
+
+```sh
+uv run --script codex/github-event-tasks/alert_plan.py --repo treyturner/nurevolution.net \
+  --trace --alert 16 --alert 17
+
+uv run --script codex/github-event-tasks/alert_plan.py --repo treyturner/nurevolution.net \
+  --alert 16 --alert 17 --bump vitest=4.1.12 --bump @vitest/coverage-v8=4.1.12 \
+  --patch /tmp/nurevolution-vitest-review.patch
+```
+
+Numbers and versions above illustrate the group verified against the merge of nurevolution.net PR #119. Choose current open alerts and registry releases for a new repair.
+
+- The planner compares the lock-only attempt with the proposed direct or ancestor upgrades. It checks compatible peers, published stable releases, current alert ranges and official reviewed advisories for all newly introduced package versions. It reports partial coverage and remaining occurrences by path.
+- A patch is a review artifact for `package.json` and the existing lockfile. Before writing it, the planner checks that the default branch, advisory set and overlapping Dependabot PRs still match the discovery snapshot. Apply the patch to a clean disposable checkout of the reported base, run the pinned frozen install and project checks, and obtain independent review of the exact proposed head.
+- Supply `--rationale` for a major upgrade or a minor upgrade across a pre-1.0 compatibility boundary. Use its published engine requirements, peer constraints and focused compatibility tests to justify the change. Overrides, package replacements and removals require explicit review of their actual dependency paths and runtime or build behavior.
+- Scheduled PR publication continues through the lockfile-only resolver. The planner produces proposals for a human-reviewed workflow with the repository's existing CI and merge authority.
+
 Inspect `alert_discovery`, `alert_preview`, `alert_repair_published`, `alert_ci_observed` and `alert_merge_verification` in the script log. If `alert_repair_blocked` reports an ambiguous write, inspect the recorded `deps/security-<batch>` branch and all PR states. The poller reconciles existing PRs on later passes and refuses to repeat an unconfirmed creation. A verified closure without merge releases the reservation for new stacks even if a maintainer changed the PR head. Inspect the preserved checkout at the path logged in `alert_repair_closed`. A closed repair stays suppressed for the same dependency and advisory snapshot.
