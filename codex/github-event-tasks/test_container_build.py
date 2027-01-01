@@ -15,7 +15,7 @@ import poll
 from poll import AppServer as RealAppServer, installation_github as real_installation_github
 
 
-REPO = "treyturner/docker-xerabora"
+REPO = "treyturner/legacy"
 HEAD = "8b2640a39a5a70411926a8c6273c52f2e4f801bb"
 THREAD = "01a268b6-29c7-7ff0-8991-c20be7d87675"
 
@@ -51,7 +51,7 @@ class ContainerBuildTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(poll, "HOME", self.home))
         self.source = poll.ContainerBuild(REPO, "main")
-        self.repo = {"full_name": "treyturner/docker-xeRAbora", "default_branch": "main", "archived": False}
+        self.repo = {"full_name": REPO, "default_branch": "main", "archived": False}
         self.pr = {"number": 10, "state": "open", "draft": False,
                    "head": {"ref": "automation/xerabora-v3.0.0", "sha": HEAD, "repo": self.repo},
                    "base": {"ref": "main", "repo": self.repo}}
@@ -96,10 +96,12 @@ class ContainerBuildTests(unittest.TestCase):
     def use_result(self):
         config = self.home / ".config/github-event-tasks/container-builds.json"
         config.parent.mkdir(parents=True)
-        config.write_text(json.dumps({REPO: dict(result_contract="container-result.v1", result_role="xerabora",
+        config.write_text(json.dumps({poll.XERABORA: dict(result_contract="container-result.v1", result_role="xerabora",
                                                  producer_id="1878152", caller_revision="c" * 40)}))
-        self.source = poll.container_source(REPO, "main")
-        self.repo["id"] = 1475998998
+        self.source = poll.container_source(poll.XERABORA, "main")
+        self.repo.update(id=1475998998, full_name=PR11["repository"])
+        self.api.repo = poll.XERABORA
+        self.run_info["workflow_id"] = 434104758
         self.pr["base"]["sha"] = "48eff622154d153e47874697a69b4d736d76e6b4"
         self.pr.update(user={"id": 1878152}, merge_commit_sha="a" * 40)
         self.run_info.update(triggering_actor={"id": 1878152}, actor={"id": 1878152}, repository=self.repo)
@@ -108,6 +110,9 @@ class ContainerBuildTests(unittest.TestCase):
             {"path": ".github/actions/build-test", "type": "tree", "mode": "040000", "sha": "b" * 40},
             {"path": self.run_info["path"], "type": "blob", "mode": "100644", "sha": "f" * 40},
         ]}
+        for path in (".github/workflows/update-check.yml", ".github/scripts/update-release.sh",
+                     ".github/scripts/pending-delivery.py"):
+            self.tree["tree"].append(dict(path=path, mode="100644", sha="e"*40, type="blob"))
         reviewed = {"truncated": False, "tree": [dict(item) for item in self.tree["tree"]]}
         self.parents = [{"sha": self.pr["base"]["sha"]}, {"sha": HEAD}]
         self.files = [self.change]
@@ -136,6 +141,7 @@ class ContainerBuildTests(unittest.TestCase):
                            phase="build", outcome="failed", failure_class="source",
                            platforms={"linux/amd64": "skipped", "linux/arm64": "skipped"})
         self.upload(self.report)
+        self.request_fixture()
         return config
 
     def upload(self, report, *, run=None, filename="container-result-xerabora.json"):
@@ -149,6 +155,212 @@ class ContainerBuildTests(unittest.TestCase):
         self.artifacts = [dict(id=18238725853, expired=False, workflow_run=link,
                                name=f"container-result-v1-xerabora-{run['id']}-1",
                                digest="sha256:" + hashlib.sha256(buf.getvalue()).hexdigest())]
+
+    def request_fixture(self, claw=False):
+        repo = self.repo
+        base, head = self.pr["base"]["sha"], self.pr["head"]["sha"]
+        self.updater = dict(id=52992272158, run_attempt=1, repository=repo, head_repository=repo,
+                            workflow_id=434078946 if claw else 434127385,
+                            path=".github/workflows/" + ("update-openclaw-release.yml" if claw else "update-check.yml"),
+                            event="schedule", head_branch="main", head_sha=base,
+                            actor=dict(id=1878152), triggering_actor=dict(id=1878152))
+        self.prepare = dict(name="prepare", conclusion="success", started_at="10:00", completed_at="10:02")
+        self.intent = dict(repository=str(repo["id"]), producer=base, base=base, head=head, event="schedule",
+                           pr=self.pr["number"], run=self.updater["id"], attempt=1,
+                           release=dict(id=123, tag=poll.release_tag(self.source, self.pr), commit="d"*40))
+        if claw:
+            self.intent.update(old="2026.12.23", new="2026.12.25", gateway_digest="sha256:" + "b"*64)
+        self.requests = []
+        self.blobs = {}
+        self.record_request()
+        get, collection = self.api.get_object.side_effect, self.api.collection.side_effect
+
+        def read(path=""):
+            if path in ("actions/runs/52992272158", "actions/runs/52992272158/attempts/1"):
+                return self.updater
+            if path == "git/commits/" + head:
+                return {"parents": [dict(sha=base)]}
+            if path == f"git/trees/{base}?recursive=1" and not claw:
+                return self.tree
+            return get(path)
+
+        def items(path, key=None):
+            if path.startswith("actions/artifacts?name="):
+                return self.requests
+            if path == "actions/runs/52992272158/attempts/1/jobs":
+                return [self.prepare, dict(name="merge", conclusion="failure")]
+            return collection(path, key)
+
+        self.api.get_object.side_effect = read
+        self.api.collection.side_effect = items
+        self.api.get.side_effect = lambda path, **kw: self.blobs.get(path, self.api.get.return_value)
+
+    def record(self, run, name, filename, payload):
+        idx = len(self.blobs) + 1
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(filename, json.dumps(payload))
+        link = dict(id=run["id"], head_sha=run["head_sha"], head_branch=run["head_branch"],
+                    repository_id=self.repo["id"], head_repository_id=self.repo["id"])
+        self.blobs[f"actions/artifacts/{idx}/zip"] = buf.getvalue()
+        return dict(id=idx, expired=False, workflow_run=link, created_at="10:01", name=name,
+                    digest="sha256:" + hashlib.sha256(buf.getvalue()).hexdigest())
+
+    def record_request(self):
+        name = f"container-request-v1-pr-{self.pr['number']}-{self.pr['head']['sha']}"
+        self.requests.append(self.record(self.updater, name, "request.json", self.intent))
+
+    def test_request_and_reviewed_producer_required(self):
+        self.use_result()
+        for obj, change in ((self.prepare, dict(conclusion="failure")), (self.requests[0], dict(created_at="11:00")),
+                            (self.updater, dict(triggering_actor=dict(id=3))), (self.updater, dict(workflow_id=19)),
+                            (self.updater, dict(event="push")), (self.requests[0], dict(digest="bad"))):
+            with patch.dict(obj, change):
+                self.assertFalse(self.candidates())
+        self.record_request()
+        self.assertEqual(len(self.candidates()), 1)
+        self.intent["release"]["commit"] = "f"*40
+        self.record_request()
+        self.assertFalse(self.candidates())
+        self.requests.clear()
+        self.assertFalse(self.candidates())
+
+    def test_never_fall_back_to_legacy_matching(self):
+        for repo in (poll.OPENCLAW, poll.XERABORA):
+            with self.assertRaises(poll.InvalidRequest):
+                poll.container_source(repo, "main")
+
+    def claw(self, gateway="assertion", browser="source"):
+        # PR #52 identities, synthetic open linkage, request and result artifacts.
+        base = "6a03c1d164b3fa6b171ff49b22e7413826f8d01b"
+        head = "00703463ed1c9b49a3ef4d5b10a590358484ce15"
+        branch = "ci/openclaw-2026.12.25"
+        config = self.home / ".config/github-event-tasks/container-builds.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({poll.OPENCLAW: dict(
+            result_contract="container-result.v1", result_role="openclaw", producer_id="1878152",
+            caller_revision="c"*40, workflow=".github/workflows/build-push.yml", branch_prefix="ci/openclaw-")}))
+        self.source = poll.container_source(poll.OPENCLAW, "main")
+        self.api.repo = poll.OPENCLAW
+        self.repo.update(id=1186495339, full_name=poll.OPENCLAW)
+        self.pr.update(number=52, user=dict(id=1878152), merge_commit_sha="a"*40)
+        self.pr["base"].update(sha=base)
+        self.pr["head"].update(sha=head, ref=branch)
+        self.run_info.update(id=52992297569, workflow_id=393701525, triggering_actor=dict(id=1878152),
+                             head_sha=head, head_branch=branch, actor=dict(id=1878152), repository=self.repo,
+                             pull_requests=[dict(number=52, head=dict(sha=head), base=dict(ref="main"))])
+        self.change.update(filename=poll.PIN, patch="@@ -1 +1 @@\n-2026.12.23\n+2026.12.25")
+        entries = [dict(path=path, type="tree", mode="040000", sha="a"*40)
+                   for path in (".github/actions/build-pr-candidate", ".github/actions/resolve/base",
+                                ".github/actions/test", "tests", "config", "sandbox", "scripts")]
+        entries += [dict(path=path, type="blob", mode="100644", sha="b"*40)
+                    for path in (self.run_info["path"], ".github/scripts/release.py", ".dockerignore",
+                                 ".github/workflows/update-openclaw-release.yml", "Dockerfile.gateway",
+                                 "Dockerfile.sandbox-browser", "Dockerfile.sandbox", "compose.inner.yaml", "compose.yaml")]
+
+        def tree(version):
+            blob = hashlib.sha1(b"blob 11\0" + version.encode() + b"\n").hexdigest()
+            return dict(truncated=False, tree=[dict(i) for i in entries] + [
+                dict(path=poll.PIN, type="blob", mode="100644", sha=blob)])
+
+        self.current, self.merged = tree("2026.12.23"), tree("2026.12.25")
+        objects = {"": self.repo, "pulls/52": self.pr, f"git/trees/{base}?recursive=1": self.current,
+                   f"git/trees/{head}?recursive=1": self.merged, f"git/trees/{'a'*40}?recursive=1": self.merged,
+                   f"git/trees/{'c'*40}?recursive=1": tree("2026.12.23"),
+                   "git/commits/" + "a"*40: dict(parents=[dict(sha=base), dict(sha=head)]),
+                   f"compare/{base}...{head}": dict(files=[self.change])}
+        self.api.get_object.side_effect = lambda path="": objects[path]
+        self.jobs, self.artifacts = [], []
+
+        def items(path, key=None):
+            if path == "actions/runs/52992297569/artifacts":
+                return self.artifacts
+            if path == "actions/runs/52992297569/attempts/1/jobs":
+                return self.jobs
+            return self.collection(path, key)
+
+        self.api.collection.side_effect = items
+        self.request_fixture(claw=True)
+        for role, failure in [("gateway", gateway), ("sandbox-browser", browser)]:
+            status = "failure" if failure else "success"
+            build = failure == "source"
+            steps = [dict(name=f"Build {role} candidate", conclusion="failure" if build else "success"),
+                     dict(name=f"Smoke test {role} candidate", conclusion="skipped" if build else status),
+                     dict(name=f"Record {role} qualification", conclusion="success")]
+            self.jobs.append(dict(self.job, id=500+len(self.jobs), name=poll.ROLES[role], steps=steps,
+                                  head_sha=head, run_id=52992297569, conclusion=status))
+            source = dict(commit="d"*40)
+            if role == "gateway":
+                source.update(base="ghcr.io/openclaw/openclaw:2026.12.25@" + self.intent["gateway_digest"])
+            else:
+                source.update(blob="c"*40)
+                if not build:
+                    source.update(base="debian:bookworm-slim@sha256:" + "e"*64, contract="test")
+            report = dict(PR11, repository=poll.OPENCLAW, pr=52, head_sha=head, checkout_sha="a"*40,
+                          workflow_sha="a"*40, run_id=52992297569, source=source, role=role,
+                          workflow_ref=f"{poll.OPENCLAW}/{self.run_info['path']}@refs/pull/52/merge",
+                          phase="build" if build else "test", outcome="failed" if failure else "passed",
+                          image=f"openclaw-{role}:pr-52", expected_version="2026.12.25", test_path="tests/image-smoke.sh",
+                          platforms={"linux/amd64": "skipped" if build else "failed" if failure else "passed"})
+            if failure:
+                report.update(failure_class=failure)
+            self.artifacts.append(self.record(self.run_info, f"container-result-v1-{role}-52992297569-1",
+                                              f"container-result-{role}.json", report))
+        return config
+
+    def test_matrix_dispatch_once(self):
+        config = self.claw()
+        with patch("sys.argv", ["poll.py", "--preview-container-builds", "--container-policy", str(config),
+                                "--repo", poll.OPENCLAW]), patch.object(poll, "log") as log:
+            poll.main()
+        self.assertEqual(len(log.call_args.kwargs["matches"]), 1)
+        self.assertFalse((self.home / ".local/state").exists())
+        self.app.call.side_effect = [{"thread": {"id": THREAD}}, TimeoutError()]
+        poll.run_container_subscription(poll.OPENCLAW, None)
+        prompt = self.app.call.call_args.args[1]["input"][0]["text"]
+        for item in ("container-result-v1-gateway-", "container-result-v1-sandbox-browser-", "Do not push"):
+            self.assertIn(item, prompt)
+        turn = {"id": "turn-1", "status": "completed", "items": [
+            {"type": "userMessage", "content": [{"text": prompt}]}]}
+        self.app.call.side_effect = [{"thread": {"turns": [turn]}}]
+        poll.run_container_subscription(poll.OPENCLAW, None)
+        poll.run_container_subscription(poll.OPENCLAW, None)
+        self.assertEqual([call.args[0] for call in self.app.call.call_args_list],
+                         ["thread/start", "turn/start", "thread/read"])
+
+    def test_matrix_nonmatches(self):
+        self.claw()
+        candidate, = self.candidates()
+        self.assertEqual(candidate["job_id"], 500)
+        for obj, change in ((self.jobs[1], dict(run_attempt=2)), (self.jobs[0], dict(id=501)),
+                            (self.jobs[0], dict(name=poll.ROLES["sandbox-browser"])),
+                            (self.jobs[0]["steps"][1], dict(name="Smoke test sandbox candidate")),
+                            (self.jobs[0]["steps"][1], dict(name="Exercise nested gateway and sandbox creation")),
+                            (self.merged["tree"][-1], dict(mode="100755")), (self.current["tree"][-1], dict(sha="f"*40)),
+                            (self.current["tree"][1], dict(sha="f"*40)), (self.run_info, dict(pull_requests=[])),
+                            (self.run_info, dict(conclusion="success")), (self.pr["head"], dict(ref="ci/openclaw-2026.12.025")),
+                            (self.change, dict(filename="Dockerfile"))):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertFalse(self.candidates())
+        self.runs.append(dict(self.run_info, run_attempt=2, conclusion="success"))
+        self.assertFalse(self.candidates())
+        self.runs.pop()
+        self.artifacts.append(self.artifacts[1])
+        self.assertFalse(self.candidates())
+        self.artifacts[:] = self.artifacts[:1]
+        self.assertFalse(self.candidates())
+        self.claw(None, "assertion")
+        self.assertEqual(self.candidates()[0]["job_id"], 501)
+        self.claw("assertion", None)
+        self.assertEqual(self.candidates()[0]["job_id"], 500)
+        self.intent["gateway_digest"] = "sha256:" + "f"*64
+        self.requests.clear()
+        self.record_request()
+        self.assertFalse(self.candidates())
+        # #37 shape: browser green, gateway base unavailable. Even
+        # a claimed source rejection on the gateway cannot qualify.
+        self.claw("source", None)
+        self.assertFalse(self.candidates())
 
     def test_real_pr11_report_is_diagnostic(self):
         self.use_result()
@@ -165,11 +377,11 @@ class ContainerBuildTests(unittest.TestCase):
     def test_classified_failures_and_dispatch_recheck(self):
         self.use_result()
         candidate, = self.candidates()
-        self.assertEqual(candidate["key"], f"{REPO}:10:{HEAD}")
-        self.api.get.assert_called_once_with("actions/artifacts/18238725853/zip", limit=16384, download=True)
+        self.assertEqual(candidate["key"], f"{poll.XERABORA}:10:{HEAD}")
+        self.api.get.assert_any_call("actions/artifacts/18238725853/zip", limit=16384, download=True)
         with patch.object(poll, "log") as log:
-            poll.run_container_subscription(REPO, None, dry_run=True)
-        log.assert_called_once_with("container_build_preview", repo=REPO, matches=[candidate])
+            poll.run_container_subscription(poll.XERABORA, None, dry_run=True)
+        log.assert_called_once_with("container_build_preview", repo=poll.XERABORA, matches=[candidate])
         self.assertFalse((self.home / ".local/state").exists())
         self.upload(dict(self.report, phase="test", failure_class="assertion",
                          platforms={"linux/amd64": "passed", "linux/arm64": "failed"}))
@@ -235,9 +447,9 @@ class ContainerBuildTests(unittest.TestCase):
             items.append(items[0])
             self.assertEqual(self.candidates(), [])
             items.pop()
-        config.write_text(json.dumps({REPO: {"result_contract": "container-result.v1"}}))
+        config.write_text(json.dumps({poll.XERABORA: {"result_contract": "container-result.v1"}}))
         with self.assertRaises(poll.InvalidRequest):
-            poll.container_source(REPO, "main")
+            poll.container_source(poll.XERABORA, "main")
 
     def test_bad_report_payload(self):
         self.use_result()
