@@ -67,6 +67,8 @@ class ContainerBuildTests(unittest.TestCase):
                     "steps": [{"name": "Run ./.github/actions/build-test", "conclusion": "failure"}]}
         self.api = Mock(repo=REPO, token="test", collection=Mock(side_effect=self.collection))
         self.api.get_object.side_effect = lambda path="": self.pr if path else self.repo
+        self.original_upstream = poll.current_upstream
+        self.upstream = self.enterContext(patch.object(poll, "current_upstream", return_value=True))
         self.client = self.enterContext(patch.object(poll, "installation_github", return_value=self.api))
         self.app = Mock()
         self.server = self.enterContext(patch.object(poll, "AppServer", return_value=self.app))
@@ -180,7 +182,7 @@ class ContainerBuildTests(unittest.TestCase):
                 return self.updater
             if path == "git/commits/" + head:
                 return {"parents": [dict(sha=base)]}
-            if path == f"git/trees/{base}?recursive=1" and not claw:
+            if not claw and path in (f"git/trees/{base}?recursive=1", f"git/trees/{head}?recursive=1"):
                 return self.tree
             return get(path)
 
@@ -210,6 +212,19 @@ class ContainerBuildTests(unittest.TestCase):
         name = f"container-request-v1-pr-{self.pr['number']}-{self.pr['head']['sha']}"
         self.requests.append(self.record(self.updater, name, "request.json", self.intent))
 
+    def test_stable_release_and_peeled_commit(self):
+        release = dict(tag="v2026.12.25", id=1, commit="a"*40)
+        with patch.object(poll, "GitHub") as public:
+            metadata = dict(tag_name=release["tag"], id=1, draft=False, prerelease=False)
+            annotated = dict(object=dict(type="tag", sha="b"*40))
+            commit = dict(object=dict(type="commit", sha=release["commit"]))
+            for change, ok in (({}, True), (dict(id=2), False), (dict(prerelease=True), False)):
+                public.return_value.get_object.side_effect = [dict(metadata, **change), annotated, commit]
+                self.assertEqual(self.original_upstream(poll.OPENCLAW, release), ok)
+            public.return_value.get_object.side_effect = [metadata, dict(object=dict(type="commit", sha="e"*40))]
+            self.assertFalse(self.original_upstream(poll.OPENCLAW, release))
+            public.assert_called_with("openclaw/openclaw")
+
     def test_request_and_reviewed_producer_required(self):
         self.use_result()
         for obj, change in ((self.prepare, dict(conclusion="failure")), (self.requests[0], dict(created_at="11:00")),
@@ -218,6 +233,9 @@ class ContainerBuildTests(unittest.TestCase):
             with patch.dict(obj, change):
                 self.assertFalse(self.candidates())
         self.record_request()
+        self.upstream.return_value = False
+        self.assertFalse(self.candidates())
+        self.upstream.return_value = True
         self.assertEqual(len(self.candidates()), 1)
         self.intent["release"]["commit"] = "f"*40
         self.record_request()

@@ -1432,6 +1432,20 @@ def matrix_failure(api, source, pr, run, jobs, request):
     return failures[0] if failures else None
 
 
+def current_upstream(repo, release):
+    # Public upstream reads only. Never send the installation credential.
+    api = GitHub("openclaw/openclaw" if repo == OPENCLAW else "hacan359/xerabora")
+    tag = release["tag"]
+    live = api.get_object("releases/tags/" + tag)
+    if (live["id"] != release["id"] or live["tag_name"] != tag
+            or live["draft"] is not False or live["prerelease"] is not False):
+        return False
+    obj = api.get_object("git/ref/tags/" + tag)["object"]
+    if obj["type"] == "tag" and SHA.fullmatch(obj["sha"]):
+        obj = api.get_object("git/tags/" + obj["sha"])["object"]
+    return obj["type"] == "commit" and obj["sha"] == release["commit"]
+
+
 def receipt_failure(api, source, pr, run, jobs):
     merge = pr.get("merge_commit_sha")
     repo_id = (run.get("repository") or {}).get("id")
@@ -1454,13 +1468,16 @@ def receipt_failure(api, source, pr, run, jobs):
                     or run["head_repository"]["id"] != repo_id):
                 return None
             request = original_request(api, source, pr, run, reviewed)
-            if not request:
+            if not request or reviewed != caller_inputs(api, run["head_sha"], run["path"], source.repo):
                 return None
-            if source.repo == OPENCLAW:
-                return matrix_failure(api, source, pr, run, jobs, request)
-        report = container_report(api, source, run)
-        if repairable_result(report, source, pr, run):
-            return jobs[0]["id"]
+        if source.repo == OPENCLAW:
+            job_id = matrix_failure(api, source, pr, run, jobs, request)
+        else:
+            report = container_report(api, source, run)
+            job_id = jobs[0]["id"] if repairable_result(report, source, pr, run) else None
+        if job_id and source.repo in (OPENCLAW, XERABORA) and not current_upstream(source.repo, request["release"]):
+            return None
+        return job_id
     except (InvalidRequest, KeyError, TypeError, ValueError, AttributeError) as exc:
         log("invalid_container_result", repo=source.repo, run_id=run["id"], reason=type(exc).__name__)
     return None
@@ -1518,9 +1535,14 @@ def container_candidates(api, source):
                        run_id=run_id, attempt=attempt, job_id=job_id)
 
 
-def container_prompt(repo, request):
+def container_prompt(repo, request, *, previous=False):
     root = f"https://github.com/{repo}"
     evidence = ""
+    if repo == XERABORA and not previous:
+        evidence = (f"Check container-request-v1-pr-{request['number']}-{request['head']}. The PR receipt is "
+                    "tag-based. Reproduce against the original release commit on the affected platform before "
+                    "editing. If the tag moved or the failure does not reproduce, leave the diff empty. "
+                    "Use no production mounts, user data or registry credentials.\n")
     if repo == OPENCLAW:
         names = [f"container-result-v1-{role}-{request['run_id']}-{request['attempt']}" for role in ROLES]
         evidence = (f"Inspect both reports {', '.join(names)} and all failed roles together. Confirm the original "
@@ -1556,7 +1578,8 @@ def reconcile_containers(db, repo, socket):
                 if request["phase"] == "creating_thread":
                     recover_thread(db, request, app, container_worktree(repo, request))
                 else:
-                    reconcile_turn(db, request, app, container_prompt(repo, request))
+                    reconcile_turn(db, request, app, container_prompt(repo, request),
+                                   container_prompt(repo, request, previous=True) if repo == XERABORA else None)
         except POLL_ERRORS as exc:
             pending_reason(db, request, error_reason(exc))
             log("container_build_pending", request=request["key"], reason=error_reason(exc))
