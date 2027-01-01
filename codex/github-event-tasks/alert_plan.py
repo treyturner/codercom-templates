@@ -72,13 +72,13 @@ def object_spans(text, start=0):
     return spans
 
 
-def replace_root_specs(text, declarations, updates):
+def replace_root_specs(text, declarations, updates, *, preserve_ranges):
     sections = object_spans(text)
     changes = []
     for name, version in updates.items():
         section, old = declarations[name]
         begin, end = object_spans(text, sections[section][0])[name]
-        prefix = old[0] if old.startswith(("^", "~")) else ""
+        prefix = old[0] if preserve_ranges and old.startswith(("^", "~")) else ""
         changes.append((begin, end, json.dumps(prefix + str(version))))
     for begin, end, replacement in sorted(changes, reverse=True):
         text = text[:begin] + replacement + text[end:]
@@ -125,7 +125,8 @@ def proposed_manifest(state, manifest, lock, traces, updates, rationale):
         related = extended
     if not set(updates).issubset(related):
         raise InvalidRequest("the proposed group includes unrelated direct dependencies")
-    return replace_root_specs(state["manifest"], declarations, updates)
+    return (replace_root_specs(state["manifest"], declarations, updates, preserve_ranges=True),
+            replace_root_specs(state["manifest"], declarations, updates, preserve_ranges=False))
 
 
 def inspect_group(state, selection):
@@ -177,10 +178,15 @@ def compare_candidates(state, selection, updates, rationale=None):
     before = graph(state["path"], state["lock"])
     choices = []
 
-    def evaluate(kind, manifest_text, changes=None):
+    def evaluate(kind, manifest_text, changes=None, pinned_manifest=None):
         try:
-            lock_text = resolve(state["path"], manifest_text, state["lock"], state["workspace"],
-                                set(changes) if changes else names, reconcile_manifest=bool(changes))
+            targets = set(changes) if changes else names
+            lock_text = resolve(state["path"], pinned_manifest or manifest_text, state["lock"], state["workspace"],
+                                targets, reconcile_manifest=bool(changes))
+            if pinned_manifest is not None and pinned_manifest != manifest_text:
+                # Reconcile ranges using the freshly pinned lock. Both managers keep a compatible locked root.
+                lock_text = resolve(state["path"], manifest_text, lock_text, state["workspace"], targets,
+                                    reconcile_manifest=True)
             if lock_text == state["lock"] and manifest_text == state["manifest"]:
                 raise InvalidRequest("resolver did not change the frozen lockfile")
             info = assess_candidate(state, manifest_text, lock_text, before, selection, changes)
@@ -194,11 +200,11 @@ def compare_candidates(state, selection, updates, rationale=None):
     evaluate("lock_only", state["manifest"])
     if updates:
         try:
-            proposal = proposed_manifest(state, manifest, lock, traces, updates, rationale)
+            proposal, pins = proposed_manifest(state, manifest, lock, traces, updates, rationale)
         except (GitHubError, InvalidRequest, ValueError) as exc:
             report["options"]["root_upgrade"] = {"blocker": str(exc)}
         else:
-            evaluate("root_upgrade", proposal, updates)
+            evaluate("root_upgrade", proposal, updates, pins)
         report["proposed_root_versions"] = {k: str(v) for k, v in sorted(updates.items())}
         if rationale:
             report["compatibility_rationale"] = rationale

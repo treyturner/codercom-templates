@@ -171,6 +171,30 @@ class CandidatePlannerTests(unittest.TestCase):
         self.assertEqual(first_report, second_report)
         self.assertEqual(plan.patch_text(self.state, first_files), plan.patch_text(self.state, second_files))
 
+    def test_non_latest_exact_group_seeds_the_lock_before_restoring_declared_ranges(self):
+        self.state["manifest"] = MANIFEST.replace('"runner" : "1.0.0"', '"runner" : "^1.0.0"').replace(
+            '"cover": "1.0.0"', '"cover": "~1.0.0"')
+        pinned = npm_lock("1.0.2", "1.0.2", "1.0.2", "1.0.2")
+
+        def resolve(path, manifest, original, workspace, names, *, reconcile_manifest):
+            if not reconcile_manifest:
+                return original
+            spec = json.loads(manifest)["devDependencies"]["runner"]
+            if spec == "1.0.2":
+                return pinned
+            if original != pinned:
+                return npm_lock("1.1.0", "1.0.2", "1.0.2", "1.0.2")
+            return pinned
+
+        self.resolver.side_effect = resolve
+        report, files = plan.compare_candidates(self.state, {9}, self.updates)
+        self.assertEqual(report["selected"], "root_upgrade")
+        self.assertEqual(files[NPM], pinned)
+        self.assertEqual(json.loads(files["package.json"])["devDependencies"],
+                         {"runner": "^1.0.2", "cover": "~1.0.2", "unrelated": "1.0.0"})
+        self.assertEqual([call.args[2] for call in self.resolver.call_args_list],
+                         [self.state["lock"], self.state["lock"], pinned])
+
     def test_lock_only_wins_if_it_clears_the_same_group(self):
         def resolve(path, manifest, original, workspace, names, *, reconcile_manifest):
             if reconcile_manifest:
