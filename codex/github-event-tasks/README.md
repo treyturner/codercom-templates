@@ -41,7 +41,7 @@ The workers share a 240-second pass budget and give each repository up to 80 sec
 
 ## RepairUpstreamContainerBuild
 
-For repositories that package upstream releases in Docker, add this line to **GitHub event subscriptions** and enable **GitHub event tasks**.
+Install the reviewed policy below before enabling **GitHub event tasks** or adding a row to **GitHub event subscriptions**. The existing xeRAbora row is
 
 ```text
 treyturner/docker-xeRAbora RepairUpstreamContainerBuild
@@ -53,17 +53,17 @@ Include each subscribed repository in the GitHub App installation. The discovery
 github-event-tasks --preview-container-builds --repo treyturner/docker-xeRAbora
 ```
 
-The poller checks open, non-draft PRs from a branch in the subscribed repository targeting its default branch. The default convention is `automation/<project>-vX.Y.Z` or `automation/vX.Y.Z`. The only PR change must advance the root Dockerfile's `ARG UPSTREAM_REF` to that stable tag in place. Moving the argument between stages does not qualify. It checks the latest `pull_request` run of `pull-request.yml` for that PR and commit. The run, **Build and test** job and **Run ./.github/actions/build-test** step must all have failed on the current attempt. GitHub reports the composite action as one step, so this also covers failures inside its setup. A separate checkout failure, canceled run, unrelated job or successful rerun does not qualify. The scheduled updater may exit successfully after leaving the PR open.
+The poller checks open, non-draft PRs from a branch in the subscribed repository targeting its default branch. The legacy convention is `automation/<project>-vX.Y.Z` or `automation/vX.Y.Z`. The only PR change must advance the root Dockerfile's `ARG UPSTREAM_REF` to that stable tag in place. Moving the argument between stages does not qualify. It checks the latest `pull_request` run of `pull-request.yml` for that PR and commit. The run, **Build and test** job and **Run ./.github/actions/build-test** step must all have failed on the current attempt. GitHub reports the composite action as one step, so this also covers failures inside its setup. A separate checkout failure, canceled run, unrelated job or successful rerun does not qualify. The scheduled updater may exit successfully after leaving the PR open.
 
-The handler starts one full-access Codex chat per repository, PR number and failed head. It checks out the exact commit under `~/dev`, links the failed job, and asks for a minimal local repair and validation on every configured platform. Review the diff in that chat before pushing it to the existing PR. A green push can let the repository's updater merge the release automatically. The poller persists request and chat IDs under `~/.local/state/github-event-tasks/OWNER/REPO/RepairUpstreamContainerBuild/`. It reconciles uncertain starts across restarts before looking up GitHub credentials, so installation or discovery outages leave native reconciliation available. Starting a new turn requires fresh evidence of the failure. A draft PR can qualify again on the same commit when marked ready. The handler uses the existing cleanup checks after a verified merge and green trunk CI.
+The handler starts one full-access Codex chat per repository, PR number and failed head. It checks out the exact commit under `~/dev`, links the failed job, and asks for a minimal local repair and validation on every configured platform. The repair worker leaves a local diff. Only the authorized coordinator can advance the existing PR after rechecking its original failed head. The poller persists request and chat IDs under `~/.local/state/github-event-tasks/OWNER/REPO/RepairUpstreamContainerBuild/`. It reconciles uncertain starts across restarts before looking up GitHub credentials, so installation or discovery outages leave native reconciliation available. Starting a new turn requires fresh evidence of the failure. A draft PR can qualify again on the same commit when marked ready. The handler uses the existing cleanup checks after a verified merge and green trunk CI.
 
 If the App Server explicitly rejects a thread or turn start as overloaded (`-32001`), the poller logs `app_server_overloaded` and saves a retry deadline. The delay varies randomly between half and all of a 15-minute window. Consecutive rejections double the window up to one hour. On the first eligible poll after the deadline, the handler rechecks the PR and failed job and reuses any confirmed thread. A timeout or disconnect still requires confirmation of what the server accepted before the poller can proceed.
 
 All chat handlers cap each App Server WebSocket message at 4 MiB and each RPC reply wait at 20 seconds, within the pass budget. The limit accommodates ordinary full thread reads on workspace versions that lack paginated history. A reply above the cap records the method and limit in the pending diagnostic and leaves the ledger in its current phase. Inspect the native task and its recent turns before taking manual action.
 
-### Optional v1 receipt policy
+### Required v1 receipt policies
 
-Existing subscriptions keep the job and step checks above. For the dual-platform pilot, these four fields in a repository's `container-builds.json` entry opt into additional evidence checks. This example uses the reviewed xeRAbora #11 caller for **diagnostic replay only**. That revision has no explicit failure signals. For repair, select a reviewed commit that includes the classified producer.
+xeRAbora and OpenClaw refuse discovery if their policy is missing or incomplete. Save lowercase keys in the private, mode-0600 file `~/.config/github-event-tasks/container-builds.json`. The two entries below illustrate the combined file. Replace the placeholder with the full reviewed OpenClaw **main** SHA. Staging the file for preview adds no subscription.
 
 ```json
 {
@@ -71,14 +71,38 @@ Existing subscriptions keep the job and step checks above. For the dual-platform
     "result_contract": "container-result.v1",
     "result_role": "xerabora",
     "producer_id": "1878152",
-    "caller_revision": "c2b56e7234171aa125e7c9185ae2b5221deb673a"
+    "caller_revision": "0c453df68ad0e8867ebbda79856c5b28e7f7b528"
+  },
+  "treyturner/openclaw": {
+    "result_contract": "container-result.v1",
+    "result_role": "openclaw",
+    "producer_id": "1878152",
+    "caller_revision": "<reviewed OpenClaw main SHA>",
+    "branch_prefix": "ci/openclaw-",
+    "workflow": ".github/workflows/build-push.yml"
   }
 }
 ```
 
-The producer is the numeric GitHub account ID for the PR author, original workflow actor and attempt initiator. Account identity alone cannot prove a scheduled release request. The reader compares the PR workflow and `.github/actions/build-test` directory at the tested merge with those at `caller_revision`. The directory includes the shared action pin and all local source and smoke checks. Changes to other workflows or funding files need no update. Review these inputs and the full dependency pins before choosing a revision. Keep the local checks self-contained in this directory. The pilot expects job key `build-test`, local image `<role>:ci`, and `.github/actions/build-test/smoke-test.sh`.
+```sh
+github-event-tasks --preview-container-builds --repo treyturner/openclaw --container-policy "$staged"
+github-event-tasks --preview-container-builds --repo treyturner/docker-xeRAbora --container-policy "$staged"
+```
 
-The poller verifies the current test merge and its parents, compares the exact base and head for a pin-only update, and checks one run-linked artifact named `container-result-v1-<role>-<run>-<attempt>`. A classified source build failure (`phase=build`, `failure_class=source`, both platforms skipped) or smoke assertion (`phase=test`, `failure_class=assertion`, first failing platform recorded in amd64 then arm64 order) may qualify. The trusted caller must distinguish those failures from setup, network, registry and runtime infrastructure errors. A generic nonzero exit is insufficient. Missing, conflicting, invalid or unclassified evidence never falls back to the legacy rule. The report grants no release authority.
+The reader verifies the producer on the PR, PR run and updater attempt, the ordered test merge, reviewed workflow and executable inputs, and the current run's role artifacts. It requires an original `container-request-v1-pr-<number>-<head>` from a successful main updater prepare job, even if the later wait failed. Missing, stale, contradictory, expired or unclassified evidence cannot authorize a task. The handler rechecks the public stable release ID and peeled tag without sending installation credentials. Re-review changes to caller and producer inputs before advancing their policy SHA.
+
+* xeRAbora requires the single increasing Dockerfile pin on `automation/xerabora-vX.Y.Z` and a classified build/source or test/assertion failure with ordered amd64 and arm64 results. The PR report proves a tag, not the historical source checkout. Reproduce on the requested commit before editing. The independent main delivery check still requires the actual commit.
+* OpenClaw requires one increasing numeric line in `.github/openclaw-version` on `ci/openclaw-X.Y.Z`. The two native reports must match the requested release commit and gateway digest. Only a verified incompatible browser file or an explicit gateway or browser smoke assertion can qualify. Pull errors, generic build failures, separate sandbox and nested Compose failures cannot. Both matrix jobs must have current-attempt evidence. If a partial rerun leaves incomplete evidence, the reader defers. One chat covers all affected roles.
+
+### Reviewed repair handoff
+
+Keep the original request and pin commit. Use a normal fast-forward repair commit on the same branch. Reproduce against the original sources, review the exact delta independently and require current green PR checks, including sandbox and Compose for OpenClaw. From the reviewed `treyturner/gha` checkout, verify the owner-requested OpenAI App review before merge.
+
+```sh
+python3 actions/container-publish/check-review.py "$repo" "$number" "$head"
+```
+
+This is a read-only review check. Recheck the request, base, head, CI and reviewed delta separately. Keep ordinary pin-only updater merges unchanged. The coordinator handles repaired heads with the existing repository merge strategy, verifies the integrated tree and main qualification, and checks published digests before closeout. The handler grants no authority to push, merge or release. To disable enrollment remove the affected subscription first, preserve ledgers and check outstanding native work before restoring a compatible policy and reader.
 
 ### Other container repositories
 
