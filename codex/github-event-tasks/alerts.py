@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 
 import dependabot as dep
-from alert_graph import PNPM, advisory, affected, alerts, content, graph, improvements
+from alert_graph import NPM, PNPM, advisory, affected, alerts, content, graph, improvements
 from alert_repair import ResolverUnavailable, candidate
 from alert_review import coordinate
 from poll import ALERT_EVENT as EVENT
@@ -32,27 +32,41 @@ def default_head(api, branch):
     return head
 
 
-def open_sources(api, repo_id, branch):
+def open_sources(api, repo_id, branch, *, include_dependency_prs=False):
     sources = {}
     for pr in api.collection(dep.query("pulls", state="open", base=branch)):
         head = pr["head"]
-        if (head.get("repo") or {}).get("id") != repo_id:
-            continue
-        if head["ref"].startswith(BRANCH):
+        same_repo = (head.get("repo") or {}).get("id") == repo_id
+        if same_repo and head["ref"].startswith(BRANCH):
             raise InvalidRequest("existing security PR requires reconciliation")
-        if pr["user"]["login"] == dep.BOT and pr["user"]["type"] == "Bot":
-            if not dep.full_sha(head["sha"]) or not positive_id(pr["number"]):
-                raise InvalidRequest("invalid Dependabot source")
-            sources[str(pr["number"])] = head["sha"]
+        number = pr["number"]
+        dependabot = same_repo and pr["user"]["login"] == dep.BOT and pr["user"]["type"] == "Bot"
+        if not dependabot:
+            if not include_dependency_prs:
+                continue
+            if not positive_id(number):
+                raise InvalidRequest("invalid dependency PR source")
+            roots = {NPM, PNPM, "package.json", "pnpm-workspace.yaml"}
+            files = {path for file in api.collection(f"pulls/{number}/files")
+                     for path in (file["filename"], file.get("previous_filename"))}
+            if not roots.intersection(files):
+                continue
+            if not same_repo:
+                raise InvalidRequest("review open fork PR touching root dependencies before planning")
+            if "pnpm-workspace.yaml" in files:
+                raise InvalidRequest("review open PR changing pnpm workspace policy before planning")
+        if not dep.full_sha(head["sha"]) or not positive_id(number):
+            raise InvalidRequest("invalid dependency PR source")
+        sources[str(number)] = head["sha"]
     return sources
 
 
-def discover(api, stacked):
+def discover(api, stacked, *, include_unpatched=False):
     repo = api.get_object()
     if repo.get("archived") is not False or repo.get("disabled") is True:
         return
     branch = repo["default_branch"]
-    sources = open_sources(api, repo["id"], branch)
+    sources = open_sources(api, repo["id"], branch, include_dependency_prs=include_unpatched)
     if stacked and sources:
         log("alert_repair_deferred", repo=api.repo, reason="pending Dependabot PRs")
         return
@@ -76,18 +90,22 @@ def discover(api, stacked):
     versions = graph(path, lock)
     active = affected(records, versions)
     covered = set()
+    competing = set()
     for sha in sources.values():
         if not dep.github_ancestor(api, base, sha):
             raise InvalidRequest("review stale Dependabot PR overlap before resolving alerts")
         proposed = graph(path, content(api, path, sha))
         covered.update(active - affected(records, proposed))
+        if include_unpatched:
+            competing.update(name for name in versions.keys() | proposed.keys()
+                             if versions.get(name) != proposed.get(name))
     targets = sorted({item["name"] for item in records
                       if item["number"] in active - covered and item["patched"]})
     reserved = {item["name"] for item in records if item["number"] in covered} - set(targets)
     log("alert_discovery", repo=api.repo, branch=branch, base=base, lockfile=path, alerts=len(records),
         affected=len(active), targets=targets, covered=sorted(covered), prs=sorted(sources),
         no_patch=[item["number"] for item in records if not item["patched"]])
-    if not targets:
+    if not targets and not include_unpatched:
         return
     manifest = content(api, "package.json", base)
     workspace = None
@@ -100,9 +118,12 @@ def discover(api, stacked):
     actionable = [item for item in records if item["number"] in active]
     digest = hashlib.sha256(json.dumps([branch, lock, manifest, workspace, actionable, sorted(covered)],
                                        sort_keys=True).encode()).hexdigest()
-    return dict(id=dep.batch_id(api.repo, digest, []), base=base, target=branch, path=path,
+    plan = dict(id=dep.batch_id(api.repo, digest, []), base=base, target=branch, path=path,
                 lock=lock, manifest=manifest, workspace=workspace, alerts=records, reserved=sorted(reserved),
                 targets=targets, covered=sorted(covered), sources=sources, repo_id=repo["id"])
+    if include_unpatched:
+        plan["competing"] = sorted(competing)
+    return plan
 
 
 def preview(repo, stacked, resolve):
