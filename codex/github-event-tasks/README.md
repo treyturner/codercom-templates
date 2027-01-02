@@ -17,6 +17,22 @@ The [template](../github-event-tasks.tf) runs GitHub subscriptions through the w
 
 Blank lines and `#` comments are allowed. Repeated repo lines combine their event lists. The poller logs and skips unknown events and continues with supported subscriptions. Configuration and ledgers are scoped to each workspace.
 
+### WatchOwnedRepos
+
+The optional `@me WatchOwnedRepos` subscription reports Watch candidates on the regular GitHub event schedule. It can share the `@me` row with `KeepWorkflowsAlive`. Each pass uses the existing workspace credential to enumerate owned repositories and read GraphQL Watch state. It verifies the same owner account with a dedicated classic PAT whose only scope is `notifications`. Save the PAT in the owner's password manager and place a copy in the owner-owned, mode-0600 regular file `~/.config/github-event-tasks/notifications-token`.
+
+Candidates must be owned originals that are neither archived nor disabled. To preserve explicit choices, put one `OWNER/REPO` per line in the optional mode-0600 `~/.config/github-event-tasks/watch-owned-exclusions` file. Blank lines and comments are accepted. The worker preserves watched, ignored, and custom settings. A candidate needs GraphQL `UNSUBSCRIBED`, confirmed repository access with the notifications credential, and a missing REST subscription. An unavailable or conflicting state does not qualify.
+
+Preview all visible owned repositories or supply `--repo OWNER/REPO` to check one. The scheduled subscription always previews. After separate approval for a specific repository, an explicit command applies Watch and reads it back.
+
+```sh
+github-event-tasks --watch-owned-repos --dry-run
+github-event-tasks --watch-owned-repos --dry-run --repo treyturner/homelab
+github-event-tasks --watch-owned-repos --apply-watch --repo treyturner/homelab
+```
+
+Before updating a running workspace, the same read-only preview is available through `uv run --script codex/github-event-tasks/poll.py` with the preview arguments. The single-target command takes a fresh reading before the PUT and confirms subscribed and unignored state afterward. GitHub does not document an atomic read-and-update endpoint for Watch. Avoid changing the same repository's settings concurrently. If readback is unavailable after a PUT, inspect the repository's current setting before another attempt.
+
 ### Completed task cleanup
 
 Once the merge's required target-branch workflows pass and the Codex task is idle, the poller deletes the merged PR branches using their confirmed heads, removes the task-created checkout and its local merged branches, and archives the native task. Dependabot cleanup includes its merged source, integration, and tracked follow-up PRs. Upstream merge cleanup requires the subscribed workflow to pass on the exact merge commit using a push, schedule, or manual dispatch trigger. All observed push workflows on that commit must independently pass. Workflow maintenance and local fixture replays have no task cleanup.

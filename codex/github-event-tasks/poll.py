@@ -41,7 +41,9 @@ CONTAINER_EVENT = "RepairUpstreamContainerBuild"
 DEPENDABOT_EVENT = "StackDependabotUpdates"
 ALERT_EVENT = "ResolveDependabotAlerts"
 KEEP_WORKFLOWS_EVENT = "KeepWorkflowsAlive"
+WATCH_OWNED_EVENT = "WatchOwnedRepos"
 OWNER_SUBSCRIPTION = "@me"
+DEFERRED_EVENTS = {KEEP_WORKFLOWS_EVENT, WATCH_OWNED_EVENT, DEPENDABOT_EVENT, ALERT_EVENT}
 INACTIVE_WORKFLOW = "disabled_inactivity"
 MERGE_WORKFLOW = ".github/workflows/upstream-merge.yml"
 WORKFLOW_TRIGGERS = {"push", "schedule", "workflow_dispatch"}
@@ -235,8 +237,8 @@ def parse_subscriptions(text):
         if not words:
             continue
         repo, *events = words
-        if repo == OWNER_SUBSCRIPTION and events == [KEEP_WORKFLOWS_EVENT]:
-            subscriptions[repo] = {KEEP_WORKFLOWS_EVENT}
+        if repo == OWNER_SUBSCRIPTION and events and set(events) <= {KEEP_WORKFLOWS_EVENT, WATCH_OWNED_EVENT}:
+            subscriptions.setdefault(repo, set()).update(events)
             continue
         if not valid_repo(repo) or not events or not all(EVENT_NAME.fullmatch(event) for event in events):
             log("invalid_subscription", line=number)
@@ -331,7 +333,8 @@ class GitHub:
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def request(self, path, limit=2_000_000, download=False, method="GET", payload=None, *, before_send=None):
+    def request(self, path, limit=2_000_000, download=False, method="GET", payload=None, *, before_send=None,
+                headers_out=None):
         credential = credential_key(self.token)
         if retry_at := retry_deadline(credential):
             raise GitHubError("GitHub credential is cooling down", retry_at=retry_at)
@@ -381,6 +384,8 @@ class GitHub:
                     data.extend(chunk)
                 status = response.status
                 link = response.headers.get("Link", "")
+                if headers_out is not None:
+                    headers_out.update((name.lower(), value) for name, value in response.headers.items())
         except HTTPError as exc:
             exc.close()
             raise GitHubError(f"artifact storage HTTP {exc.code}") from None
@@ -1711,19 +1716,21 @@ def maintenance_failure(exc, operation, **context):
         raise exc
 
 
-def owned_repositories(github):
-    login = github.get_object("user").get("login")
-    if not isinstance(login, str) or not valid_repo(f"{login}/_"):
-        raise GitHubError("GitHub did not return a valid authenticated account")
-    repos = set()
+def owned_repository_records(github, login):
     for repo in github.collection("user/repos?affiliation=owner"):
         name = repo.get("full_name")
         owner = repo.get("owner")
         owner_login = owner.get("login") if isinstance(owner, dict) else None
         if (valid_repo(name) and isinstance(owner_login, str)
                 and name.split("/")[0].lower() == owner_login.lower() == login.lower()):
-            repos.add(name.lower())
-    return repos
+            yield repo
+
+
+def owned_repositories(github):
+    login = github.get_object("user").get("login")
+    if not isinstance(login, str) or not valid_repo(f"{login}/_"):
+        raise GitHubError("GitHub did not return a valid authenticated account")
+    return {repo["full_name"].lower() for repo in owned_repository_records(github, login)}
 
 
 def workflow_state(github, path, workflow_id):
@@ -1833,8 +1840,7 @@ def maintain_repositories(repos, include_owned, token, dry_run, db):
 
 
 def poll_subscriptions(subscriptions, socket, token):
-    deferred_events = {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT}
-    repos = {repo: events - deferred_events for repo, events in subscriptions.items() if events - deferred_events}
+    repos = {repo: events - DEFERRED_EVENTS for repo, events in subscriptions.items() if events - DEFERRED_EVENTS}
     if not repos:
         return
     with scheduled_pass("github_events") as db:
@@ -1970,18 +1976,22 @@ def main():
     mode.add_argument("--preview-container-builds", action="store_true",
                       help="list eligible upstream container failures for --repo without creating tasks")
     mode.add_argument("--keep-workflows-alive", action="store_true", help="maintain subscribed GitHub workflows")
+    mode.add_argument("--watch-owned-repos", action="store_true", help="preview Watch changes for owned repositories")
     mode.add_argument("--pause", action="store_true", help="pause scheduled event handlers in this workspace")
     mode.add_argument("--resume", action="store_true", help="clear the workspace pause override")
     mode.add_argument("--status", action="store_true", help="inspect pause, socket, cooldowns, and pending ledger entries")
-    parser.add_argument("--dry-run", action="store_true", help="show which workflows would be enabled")
-    parser.add_argument("--repo", help="GitHub repository for replay, container preview, or filtered status")
+    parser.add_argument("--dry-run", action="store_true", help="preview workflow maintenance or Watch changes")
+    parser.add_argument("--repo", help="GitHub repository for replay, preview, Watch, or filtered status")
+    parser.add_argument("--apply-watch", action="store_true", help="apply Watch to exactly the specified repository")
     parser.add_argument("--attempt", type=int, default=1, help="run attempt for the replay fixture (default: 1)")
     parser.add_argument("--container-policy", type=Path, help="staged repository policy for read-only preview only")
     args = parser.parse_args()
     if args.container_policy and not args.preview_container_builds:
         parser.error("--container-policy requires --preview-container-builds")
-    if args.dry_run and not args.keep_workflows_alive:
-        parser.error("--dry-run requires --keep-workflows-alive")
+    if args.dry_run and not (args.keep_workflows_alive or args.watch_owned_repos):
+        parser.error("--dry-run requires --keep-workflows-alive or --watch-owned-repos")
+    if args.apply_watch and not (args.watch_owned_repos and valid_repo(args.repo) and not args.dry_run):
+        parser.error("--apply-watch requires --watch-owned-repos and --repo OWNER/REPO without --dry-run")
     os.umask(0o077)
     if args.pause or args.resume or args.status:
         override = pause_file()
@@ -2001,6 +2011,16 @@ def main():
             parser.error("--preview-container-builds requires --repo OWNER/REPO")
         run_container_subscription(args.repo.lower(), None, dry_run=True, config=args.container_policy)
         return
+    if args.watch_owned_repos:
+        from watch_owned import run
+
+        if args.repo is not None and not valid_repo(args.repo):
+            parser.error("--watch-owned-repos --repo requires OWNER/REPO")
+        if args.apply_watch and polling_paused("watch_owned_repos"):
+            raise SystemExit(1)
+        if not run(args.repo.lower() if args.repo else None, apply=args.apply_watch, seconds=PASS_SECONDS):
+            raise SystemExit(1)
+        return
     if not (args.replay or args.dry_run):
         poller = "keep_workflows_alive" if args.keep_workflows_alive else "github_events"
         if polling_paused(poller):
@@ -2019,12 +2039,17 @@ def main():
         raise InvalidRequest("invalid encoded workspace subscriptions") from exc
     if args.keep_workflows_alive:
         keep_workflows_alive(subscriptions, args.dry_run)
-    elif any(events - {KEEP_WORKFLOWS_EVENT, DEPENDABOT_EVENT, ALERT_EVENT} for events in subscriptions.values()):
+        return
+    if any(events - DEFERRED_EVENTS for events in subscriptions.values()):
         if socket.is_socket():
             token = github_token() if any(MERGE_EVENT in events for events in subscriptions.values()) else None
             poll_subscriptions(subscriptions, socket, token)
         else:
             log("app_server_unavailable", poller="github_events", socket=str(socket))
+    if WATCH_OWNED_EVENT in subscriptions.get(OWNER_SUBSCRIPTION, ()):
+        from watch_owned import run
+
+        run()
 
 
 if __name__ == "__main__":

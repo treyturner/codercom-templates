@@ -11,7 +11,7 @@ data "coder_parameter" "github_event_tasks" {
 data "coder_parameter" "github_event_subscriptions" {
   name         = "github_event_subscriptions"
   display_name = "GitHub event subscriptions"
-  description  = "Enter owner/repo followed by space-separated event names. Use @me KeepWorkflowsAlive for owned repositories."
+  description  = "Enter owner/repo followed by event names. Use @me for KeepWorkflowsAlive or WatchOwnedRepos (preview)."
   type         = "string"
   form_type    = "textarea"
   mutable      = true
@@ -37,10 +37,13 @@ resource "coder_script" "github_event_tasks" {
     install -d -m 700 "$tools_dir"
     mkdir -p "$bin_dir"
     staging=$(mktemp -d "$tools_dir/.install.XXXXXX")
-    trap 'rm -f "$staging/poll.py" "$staging/pr_gate.py" "$staging/github-event-tasks"; rmdir "$staging"' EXIT
+    trap 'rm -f "$staging/poll.py" "$staging/pr_gate.py" "$staging/watch_owned.py" "$staging/github-event-tasks"; rmdir "$staging"' EXIT
     cat > "$staging/pr_gate.py" <<'GITHUB_EVENT_PR_GATE'
     ${file("${path.module}/github-event-tasks/pr_gate.py")}
     GITHUB_EVENT_PR_GATE
+    cat > "$staging/watch_owned.py" <<'GITHUB_EVENT_WATCH_OWNED'
+    ${file("${path.module}/github-event-tasks/watch_owned.py")}
+    GITHUB_EVENT_WATCH_OWNED
     base64 --decode <<'GITHUB_EVENT_POLLER' | gzip -dc > "$staging/poll.py"
     ${base64gzip(file("${path.module}/github-event-tasks/poll.py"))}
     GITHUB_EVENT_POLLER
@@ -49,7 +52,7 @@ resource "coder_script" "github_event_tasks" {
     exec /usr/local/bin/uv run --no-project --python /usr/bin/python3 --script "$HOME/.local/lib/github-event-tasks/poll.py" "$@"
     GITHUB_EVENT_CLI
     chmod 700 "$staging/github-event-tasks"
-    mv -f "$staging/poll.py" "$staging/pr_gate.py" "$tools_dir/"
+    mv -f "$staging/watch_owned.py" "$staging/pr_gate.py" "$staging/poll.py" "$tools_dir/"
     mv -f "$staging/github-event-tasks" "$bin_dir/"
     export GITHUB_EVENT_SUBSCRIPTIONS_B64='${base64encode(data.coder_parameter.github_event_subscriptions.value)}'
     "$bin_dir/github-event-tasks"

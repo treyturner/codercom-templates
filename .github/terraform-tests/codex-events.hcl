@@ -16,6 +16,7 @@ run "event_script_sizes" {
         example/site StackDependabotUpdates ResolveDependabotAlerts
         example/tests ResolveDependabotAlerts
         example/docker-widget RepairUpstreamContainerBuild
+        @me WatchOwnedRepos
       SUBSCRIPTIONS
     }
   }
