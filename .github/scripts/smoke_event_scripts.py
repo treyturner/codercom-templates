@@ -63,6 +63,9 @@ def smoke(scripts, home):
         startup = run(["/bin/bash", "-c", script], env, home)
         if missing_dependency not in {event["event"] for event in startup}:
             raise SystemExit(f"{address} did not report the missing dependency: {startup}")
+        missing_watch = {"event": "watch_owned_failed", "repo": None, "reason": "missing notifications-token"}
+        if address == "coder_script.github_event_tasks[0]" and missing_watch not in startup:
+            raise SystemExit(f"Scheduled Watch preview did not report its missing credential: {startup}")
         print(f"{address} passed its startup and pause smoke checks ({len(scripts[address].encode())} bytes)")
     if cli.stat().st_mode & 0o777 != 0o700:
         raise SystemExit("Installed CLI executable has unexpected permissions")
